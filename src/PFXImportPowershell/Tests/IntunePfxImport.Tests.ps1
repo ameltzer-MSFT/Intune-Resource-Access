@@ -1153,6 +1153,310 @@ Describe 'IntunePfxImport 3.0 script module' {
         if ($sampleText -notmatch '\$failedRunKey\.Delete\(\)') { throw 'E2E sample does not remove a newly created key after a pre-submission failure.' }
     }
 
+    Context 'E2E certificate expiry' {
+        BeforeAll {
+            $samplePath = Join-Path $PSScriptRoot '..\Examples\Test-IntunePfxImportE2E.ps1'
+            $tokens = $null
+            $errors = $null
+            $sampleAst = [Management.Automation.Language.Parser]::ParseFile($samplePath, [ref]$tokens, [ref]$errors)
+            if (@($errors).Count -ne 0) { throw "E2E sample parser errors: $($errors.Message -join '; ')" }
+
+            $certificateParameters = $sampleAst.ParamBlock.Parameters | Where-Object {
+                $_.Name.VariablePath.UserPath -in @(
+                    'TargetUpn', 'CertificateSubject', 'CertificateNotAfter',
+                    'Algorithm', 'Curve', 'KeySize'
+                )
+            }
+            $generation = $sampleAst.Find({
+                param($node)
+                $node -is [Management.Automation.Language.IfStatementAst] -and
+                $node.Extent.Text.StartsWith("if (`$Algorithm -eq 'rsa') {")
+            }, $true)
+            $certificateAssignment = $sampleAst.Find({
+                param($node)
+                $node -is [Management.Automation.Language.AssignmentStatementAst] -and
+                $node.Left.Extent.Text -eq '$certificate' -and
+                $node.Right.Extent.Text.Contains('CreateSelfSigned')
+            }, $true)
+            $sampleText = $sampleAst.Extent.Text
+            $generationText = $sampleText.Substring(
+                $generation.Extent.StartOffset,
+                $certificateAssignment.Extent.EndOffset - $generation.Extent.StartOffset)
+
+            $generateSampleCertificate = [scriptblock]::Create(@"
+param($($certificateParameters.Extent.Text -join ",`n"))
+`$certificateKey = `$null
+try {
+    $generationText
+    `$certificate
+}
+finally {
+    if (`$certificateKey) { `$certificateKey.Dispose() }
+}
+"@)
+        }
+
+        It 'uses the requested expiry and timezone for <Algorithm> certificates' -TestCases @(
+            @{ Algorithm = 'rsa' }
+            @{ Algorithm = 'ecc' }
+        ) {
+            param($Algorithm)
+            $expiry = [DateTimeOffset]::UtcNow.AddMonths(3).ToOffset([TimeSpan]::FromHours(-7))
+            $certificate = & $generateSampleCertificate -TargetUpn 'test@contoso.com' -Algorithm $Algorithm -CertificateNotAfter $expiry.ToString('o') 6>$null
+            try {
+                $actualExpiry = [DateTimeOffset]$certificate.NotAfter.ToUniversalTime()
+                $actualExpiry.ToUnixTimeSeconds() | Should -Be $expiry.ToUnixTimeSeconds()
+            }
+            finally {
+                $certificate.Dispose()
+            }
+        }
+
+        It 'preserves the seven-day default expiry' {
+            $earliestExpiry = [DateTimeOffset]::UtcNow.AddDays(7).ToUnixTimeSeconds()
+            $certificate = & $generateSampleCertificate -TargetUpn 'test@contoso.com' 6>$null
+            try {
+                $latestExpiry = [DateTimeOffset]::UtcNow.AddDays(7).ToUnixTimeSeconds()
+                $actualExpiry = ([DateTimeOffset]$certificate.NotAfter.ToUniversalTime()).ToUnixTimeSeconds()
+                $actualExpiry | Should -BeGreaterOrEqual $earliestExpiry
+                $actualExpiry | Should -BeLessOrEqual $latestExpiry
+            }
+            finally {
+                $certificate.Dispose()
+            }
+        }
+
+        It 'rejects an expired date before generating a certificate' {
+            {
+                & $generateSampleCertificate -TargetUpn 'test@contoso.com' -CertificateNotAfter '2000-01-01T00:00:00Z'
+            } | Should -Throw '*-CertificateNotAfter must be a future date.*'
+        }
+    }
+
+    Context 'E2E PFX retention' {
+        BeforeAll {
+            $samplePath = Join-Path $PSScriptRoot '..\Examples\Test-IntunePfxImportE2E.ps1'
+            $tokens = $null
+            $errors = $null
+            $sampleAst = [Management.Automation.Language.Parser]::ParseFile($samplePath, [ref]$tokens, [ref]$errors)
+            if (@($errors).Count -ne 0) { throw "E2E sample parser errors: $($errors.Message -join '; ')" }
+            $sampleText = $sampleAst.Extent.Text
+            $parameters = $sampleAst.ParamBlock.Parameters | Where-Object {
+                $_.Name.VariablePath.UserPath -in @(
+                    'TargetUpn', 'CertificateSubject', 'CertificateNotAfter',
+                    'Algorithm', 'Curve', 'KeySize', 'PfxExportProfile',
+                    'PfxOutputPath', 'PfxPassword'
+                )
+            }
+            $exportFunction = $sampleAst.Find({
+                param($node)
+                $node -is [Management.Automation.Language.FunctionDefinitionAst] -and
+                $node.Name -eq 'Export-TestPkcs12'
+            }, $true)
+            $preflightStart = $sampleAst.Find({
+                param($node)
+                $node -is [Management.Automation.Language.AssignmentStatementAst] -and
+                $node.Left.Extent.Text -eq '$resolvedPfxOutputPath'
+            }, $true)
+            $preflightText = $sampleText.Substring(
+                $preflightStart.Extent.StartOffset,
+                $exportFunction.Extent.StartOffset - $preflightStart.Extent.StartOffset)
+            $generation = $sampleAst.Find({
+                param($node)
+                $node -is [Management.Automation.Language.IfStatementAst] -and
+                $node.Extent.Text.StartsWith("if (`$Algorithm -eq 'rsa') {")
+            }, $true)
+            $saveOutput = $sampleAst.Find({
+                param($node)
+                $node -is [Management.Automation.Language.IfStatementAst] -and
+                $node.Extent.Text.StartsWith('if ($resolvedPfxOutputPath) {') -and
+                $node.Extent.Text.Contains('$outputStream')
+            }, $true)
+            $generationText = $sampleText.Substring(
+                $generation.Extent.StartOffset,
+                $saveOutput.Extent.EndOffset - $generation.Extent.StartOffset)
+            $recordAssignment = $sampleAst.Find({
+                param($node)
+                $node -is [Management.Automation.Language.AssignmentStatementAst] -and
+                $node.Left.Extent.Text -eq '$record' -and
+                $node.Right.Extent.Text.Contains('New-IntuneUserPfxCertificate')
+            }, $true)
+            # Use the real record command with an offline RSA public key instead of a machine key.
+            $recordText = $recordAssignment.Extent.Text.Replace(
+                '-KeyName $KeyName', '-KeyName $KeyName -KeyFilePath $PublicKeyPath')
+            $passwordAssignment = $sampleAst.Find({
+                param($node)
+                $node -is [Management.Automation.Language.AssignmentStatementAst] -and
+                $node.Left.Extent.Text -eq '$passwordText' -and
+                $node.Right.Extent.Text.Contains('NetworkCredential')
+            }, $true)
+            $mainTry = $sampleAst.EndBlock.Statements | Where-Object {
+                $_ -is [Management.Automation.Language.TryStatementAst]
+            } | Select-Object -Last 1
+            $runSamplePfx = [scriptblock]::Create(@"
+param($($parameters.Extent.Text -join ",`n"),
+    [string]`$WorkingPfxPath, [string]`$PublicKeyPath,
+    [switch]`$FailImport, [switch]`$RaceOutput)
+Set-StrictMode -Version Latest
+`$ErrorActionPreference = 'Stop'
+$preflightText
+$($exportFunction.Extent.Text)
+`$pfxPath = `$WorkingPfxPath
+`$certificate = `$null
+`$certificateKey = `$null
+`$graphConnected = `$false
+`$createdKey = `$false
+`$recordSubmissionAttempted = `$false
+`$ProviderName = 'offline-provider'
+`$KeyName = 'offline-key'
+`$IntendedPurpose = 'smimeEncryption'
+`$passwordText = `$null
+try {
+    $($passwordAssignment.Extent.Text)
+    if (`$RaceOutput) { [IO.File]::WriteAllText(`$resolvedPfxOutputPath, 'race sentinel') }
+    $generationText
+    $recordText
+    if (`$FailImport) { throw 'Simulated tenant import failure.' }
+    [pscustomobject]@{
+        Record = `$record
+        ExportedBytes = `$pfxBytes
+        Thumbprint = `$certificate.Thumbprint
+    }
+}
+finally $($mainTry.Finally.Extent.Text)
+"@)
+            $retentionRsa = [Security.Cryptography.RSACng]::new(2048)
+            $retentionPublicKeyPath = Join-Path $TestDrive 'retention-public.bin'
+            [IO.File]::WriteAllBytes($retentionPublicKeyPath, $retentionRsa.Key.Export(
+                [Security.Cryptography.CngKeyBlobFormat]::new('RSAPUBLICBLOB')))
+            $retentionPassword = ConvertTo-SecureString 'retention-test-password' -AsPlainText -Force
+        }
+
+        AfterAll {
+            $retentionRsa.Dispose()
+            $retentionPassword.Dispose()
+        }
+
+        BeforeEach {
+            $workingPfxPath = Join-Path $TestDrive 'retention-working.pfx'
+            $retainedPfxPath = Join-Path $TestDrive "$([Guid]::NewGuid()).pfx"
+            Mock Read-Host { throw 'Unexpected password prompt.' }
+        }
+
+        It 'retains exactly the exported and submitted bytes for <Algorithm> / <Profile>' -TestCases @(
+            @{ Algorithm = 'rsa'; Profile = 'Pbes2Aes256Sha256' }
+            @{ Algorithm = 'ecc'; Profile = 'Pkcs12TripleDesSha1' }
+        ) {
+            param($Algorithm, $Profile)
+            $output = & $runSamplePfx -TargetUpn 'test@contoso.com' -Algorithm $Algorithm `
+                -PfxExportProfile $Profile -PfxOutputPath $retainedPfxPath `
+                -PfxPassword $retentionPassword -WorkingPfxPath $workingPfxPath `
+                -PublicKeyPath $retentionPublicKeyPath 6>&1
+            $result = $output[-1]
+            $savedBytes = [IO.File]::ReadAllBytes($retainedPfxPath)
+            [Convert]::ToBase64String($savedBytes) | Should -Be ([Convert]::ToBase64String($result.ExportedBytes))
+            [Convert]::ToBase64String($result.Record.EncryptedPfxBlob) | Should -Be ([Convert]::ToBase64String($savedBytes))
+            $hash = (Get-FileHash -LiteralPath $retainedPfxPath -Algorithm SHA256).Hash
+            ($output | Out-String) | Should -BeLike "*PFX SHA-256 byte hash: $hash*"
+            $roundTrip = [Security.Cryptography.X509Certificates.X509Certificate2]::new(
+                $savedBytes, $retentionPassword,
+                [Security.Cryptography.X509Certificates.X509KeyStorageFlags]::EphemeralKeySet)
+            try {
+                $roundTrip.Thumbprint | Should -Be $result.Thumbprint
+                $roundTrip.HasPrivateKey | Should -BeTrue
+            }
+            finally {
+                $roundTrip.Dispose()
+            }
+            $bytesConsumed = 0
+            $pkcs12 = [Security.Cryptography.Pkcs.Pkcs12Info]::Decode(
+                [ReadOnlyMemory[byte]]::new($savedBytes), [ref]$bytesConsumed, $false)
+            $bytesConsumed | Should -Be $savedBytes.Length
+            $pkcs12.VerifyMac('retention-test-password') | Should -BeTrue
+            $linkedBagIds = @(
+                foreach ($contents in $pkcs12.AuthenticatedSafe) {
+                    if ($contents.ConfidentialityMode -eq
+                        [Security.Cryptography.Pkcs.Pkcs12ConfidentialityMode]::Password) {
+                        $contents.Decrypt('retention-test-password')
+                    }
+                    foreach ($bag in $contents.GetBags()) {
+                        $attributes = @($bag.Attributes | Where-Object { $_.Oid.Value -eq '1.2.840.113549.1.9.21' })
+                        $attributes.Count | Should -Be 1
+                        $attributes[0].Values.Count | Should -Be 1
+                        $attributes[0].Values[0].RawData.Length | Should -BeGreaterThan 2
+                        [Convert]::ToBase64String($attributes[0].Values[0].RawData)
+                    }
+                }
+            )
+            $linkedBagIds.Count | Should -Be 2
+            $linkedBagIds[0] | Should -Be $linkedBagIds[1]
+            Test-Path -LiteralPath $workingPfxPath | Should -BeFalse
+            Assert-MockCalled Read-Host -Times 0 -Exactly
+        }
+
+        It 'securely prompts when retaining a PFX without a supplied password' {
+            Mock Read-Host { $retentionPassword }
+            $result = & $runSamplePfx -TargetUpn 'test@contoso.com' -PfxOutputPath $retainedPfxPath `
+                -WorkingPfxPath $workingPfxPath -PublicKeyPath $retentionPublicKeyPath 6>$null
+            $decrypted = $retentionRsa.Decrypt(
+                [Convert]::FromBase64String($result.Record.EncryptedPfxPassword),
+                [Security.Cryptography.RSAEncryptionPadding]::OaepSHA512)
+            [Text.Encoding]::ASCII.GetString($decrypted) | Should -Be 'retention-test-password'
+            Assert-MockCalled Read-Host -Times 1 -Exactly -ParameterFilter { $AsSecureString }
+        }
+
+        It 'rejects an existing output before prompting or creating the temporary PFX' {
+            [IO.File]::WriteAllText($retainedPfxPath, 'existing sentinel')
+            {
+                & $runSamplePfx -TargetUpn 'test@contoso.com' -PfxOutputPath $retainedPfxPath `
+                    -WorkingPfxPath $workingPfxPath -PublicKeyPath $retentionPublicKeyPath
+            } | Should -Throw '*already exists*'
+            [IO.File]::ReadAllText($retainedPfxPath) | Should -Be 'existing sentinel'
+            Test-Path -LiteralPath $workingPfxPath | Should -BeFalse
+            Assert-MockCalled Read-Host -Times 0 -Exactly
+        }
+
+        It 'does not overwrite an output created after preflight validation' {
+            {
+                & $runSamplePfx -TargetUpn 'test@contoso.com' -PfxOutputPath $retainedPfxPath `
+                    -PfxPassword $retentionPassword -WorkingPfxPath $workingPfxPath `
+                    -PublicKeyPath $retentionPublicKeyPath -RaceOutput 6>$null
+            } | Should -Throw
+            [IO.File]::ReadAllText($retainedPfxPath) | Should -Be 'race sentinel'
+            Test-Path -LiteralPath $workingPfxPath | Should -BeFalse
+        }
+
+        It 'preserves random-password no-prompt behavior and default temporary cleanup' {
+            $result = & $runSamplePfx -TargetUpn 'test@contoso.com' `
+                -WorkingPfxPath $workingPfxPath -PublicKeyPath $retentionPublicKeyPath 6>$null
+            $decrypted = $retentionRsa.Decrypt(
+                [Convert]::FromBase64String($result.Record.EncryptedPfxPassword),
+                [Security.Cryptography.RSAEncryptionPadding]::OaepSHA512)
+            [Text.Encoding]::ASCII.GetString($decrypted) | Should -Match '^[0-9a-f]{32}$'
+            Test-Path -LiteralPath $workingPfxPath | Should -BeFalse
+            Test-Path -LiteralPath $retainedPfxPath | Should -BeFalse
+            Assert-MockCalled Read-Host -Times 0 -Exactly
+        }
+
+        It 'retains a valid PFX but deletes the temporary file after tenant import failure' {
+            {
+                & $runSamplePfx -TargetUpn 'test@contoso.com' -PfxOutputPath $retainedPfxPath `
+                    -PfxPassword $retentionPassword -WorkingPfxPath $workingPfxPath `
+                    -PublicKeyPath $retentionPublicKeyPath -FailImport 6>$null
+            } | Should -Throw '*Simulated tenant import failure*'
+            $roundTrip = [Security.Cryptography.X509Certificates.X509Certificate2]::new(
+                [IO.File]::ReadAllBytes($retainedPfxPath), $retentionPassword,
+                [Security.Cryptography.X509Certificates.X509KeyStorageFlags]::EphemeralKeySet)
+            try {
+                $roundTrip.HasPrivateKey | Should -BeTrue
+            }
+            finally {
+                $roundTrip.Dispose()
+            }
+            Test-Path -LiteralPath $workingPfxPath | Should -BeFalse
+        }
+    }
+
     It 'preserves sovereign cloud AuthUri and GraphUri selections' {
         Mock -CommandName Invoke-RestMethod -ModuleName IntunePfxImport {
             [pscustomobject]@{ access_token = 'government-token'; expires_in = 3600 }

@@ -16,7 +16,8 @@ certificate configuration.
 After the record is submitted, the Entra application, machine key, and Intune
 record are intentionally retained because Certificate Connector processing is
 asynchronous. A newly created key is removed if the run fails before submission.
-The temporary PFX file is always deleted.
+The temporary PFX file is always deleted. With PfxOutputPath, a separate copy
+of the exact submitted PFX bytes is retained even if tenant import fails.
 
 Run from an elevated PowerShell 7 session. The script can install Microsoft
 Graph PowerShell modules for the current user and can open an admin-consent page.
@@ -29,6 +30,11 @@ temporary imported certificate record.
 X.500 subject for the temporary certificate. Defaults to CN=<TargetUpn>. The
 target UPN remains in the certificate email Subject Alternative Name so Intune
 can infer the user identity independently of the subject.
+
+.PARAMETER CertificateNotAfter
+Expiry date and time for the temporary certificate. Defaults to seven days
+from the start of the run and must be in the future. Use an ISO 8601 value with
+an explicit time zone, such as 2027-01-01T00:00:00Z.
 
 .PARAMETER TenantId
 Optional Microsoft Entra tenant GUID. When omitted, the script prompts for
@@ -72,6 +78,27 @@ Key size for an RSA certificate. Valid only when Algorithm is rsa. Defaults to
 Intune certificate purpose assigned to the imported record. Defaults to
 smimeEncryption.
 
+.PARAMETER PfxExportProfile
+Password-based encryption and integrity profile used to export the temporary
+PKCS#12 PFX. Default preserves the runtime-selected behavior.
+Pkcs12TripleDesSha1 selects the broadly compatible legacy 3DES/SHA-1 profile.
+Pbes2Aes256Sha256 selects AES-256-CBC encryption with PBKDF2-HMAC-SHA256
+and a SHA-256 PKCS#12 MAC.
+
+.PARAMETER PfxOutputPath
+Optional persistent copy of the exact PFX bytes submitted to Intune. The parent
+directory must exist and the file must not already exist. Protect this file:
+it contains the certificate's private key. Prints the filename and PFX SHA-256
+byte hash, which is distinct from the certificate thumbprint. This does not
+prove delivered/decrypted device payload bytes are unchanged; hash a recovered
+device payload separately to establish that.
+
+.PARAMETER PfxPassword
+Optional secure password for the generated PFX. With PfxOutputPath and no
+password, prompts securely before local machine or tenant changes. Without
+either parameter, uses a random password and does not prompt. No password is
+printed or saved; retain it securely for direct import of the saved PFX.
+
 .PARAMETER ConnectorServiceAccount
 Optional Windows account used by the Certificate Connector service. When the
 script creates the machine key, this account is granted read access.
@@ -92,10 +119,28 @@ Uses a custom certificate subject while retaining the target UPN in the email
 Subject Alternative Name used for Intune identity inference.
 
 .EXAMPLE
+.\Test-IntunePfxImportE2E.ps1 -TargetUpn user@contoso.com -CertificateNotAfter '2027-01-01T00:00:00Z'
+
+Sets the certificate expiry to midnight UTC on January 1, 2027 instead of the
+default seven-day lifetime.
+
+.EXAMPLE
 .\Test-IntunePfxImportE2E.ps1 -TenantId 00000000-0000-0000-0000-000000000000 -TargetUpn user@contoso.com -Algorithm ecc -Curve nistP384
 
 Restricts sign-in to the specified tenant and runs the workflow with an ECC
 P-384 certificate.
+
+.EXAMPLE
+.\Test-IntunePfxImportE2E.ps1 -TargetUpn user@contoso.com -PfxExportProfile Pkcs12TripleDesSha1
+
+Exports the temporary PFX with the broadly compatible 3DES/SHA-1 profile.
+
+.EXAMPLE
+$password = Read-Host 'PFX password' -AsSecureString
+.\Test-IntunePfxImportE2E.ps1 -TargetUpn user@contoso.com -Setup $setup -PfxExportProfile Pbes2Aes256Sha256 -CertificateNotAfter '2027-01-01T00:00:00Z' -PfxOutputPath .\repro.pfx -PfxPassword $password
+
+Retains the same PFX submitted to Intune for direct Mac/iOS import comparison,
+using a reusable setup object and securely supplied password.
 
 .EXAMPLE
 .\Test-IntunePfxImportE2E.ps1 -TargetUpn user@contoso.com -ApplicationId 11111111-1111-1111-1111-111111111111
@@ -121,6 +166,14 @@ param(
 
     [ValidateNotNullOrEmpty()]
     [string]$CertificateSubject = "CN=$TargetUpn",
+
+    [ValidateScript({
+        if ($_ -le [DateTimeOffset]::UtcNow) {
+            throw '-CertificateNotAfter must be a future date.'
+        }
+        $true
+    })]
+    [DateTimeOffset]$CertificateNotAfter = [DateTimeOffset]::UtcNow.AddDays(7),
 
     [ValidatePattern('^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$')]
     [string]$TenantId,
@@ -152,6 +205,16 @@ param(
     [ValidateSet('unassigned', 'smimeEncryption', 'smimeSigning', 'vpn', 'wifi')]
     [string]$IntendedPurpose = 'smimeEncryption',
 
+    [ValidateSet('Default', 'Pkcs12TripleDesSha1', 'Pbes2Aes256Sha256')]
+    [string]$PfxExportProfile = 'Default',
+
+    [ValidateNotNullOrEmpty()]
+    [string]$PfxOutputPath,
+
+    [ValidateNotNull()]
+    [ValidateScript({ $_.Length -gt 0 })]
+    [Security.SecureString]$PfxPassword,
+
     [ValidateNotNullOrEmpty()]
     [string]$ConnectorServiceAccount,
 
@@ -177,6 +240,86 @@ if ($Setup -and $ApplicationId) {
 }
 if (($Setup -or $ApplicationId) -and $PSBoundParameters.ContainsKey('ApplicationDisplayName')) {
     throw '-ApplicationDisplayName is available only during application onboarding.'
+}
+
+$resolvedPfxOutputPath = $null
+if ($PfxOutputPath) {
+    $outputProvider = $null
+    $outputDrive = $null
+    $resolvedPfxOutputPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath(
+        $PfxOutputPath, [ref]$outputProvider, [ref]$outputDrive)
+    if ($outputProvider.Name -ne 'FileSystem') {
+        throw '-PfxOutputPath must be a file system path.'
+    }
+    if (-not [IO.Directory]::Exists([IO.Path]::GetDirectoryName($resolvedPfxOutputPath))) {
+        throw 'The parent directory for -PfxOutputPath must already exist.'
+    }
+    if (Test-Path -LiteralPath $resolvedPfxOutputPath) {
+        throw "PFX output path '$resolvedPfxOutputPath' already exists. Choose a new filename."
+    }
+}
+$effectivePfxPassword = $PfxPassword
+if ($resolvedPfxOutputPath -and $null -eq $effectivePfxPassword) {
+    $effectivePfxPassword = Read-Host 'Password for the retained PFX (keep it securely for direct import)' -AsSecureString
+    if ($null -eq $effectivePfxPassword -or $effectivePfxPassword.Length -eq 0) {
+        throw 'The retained PFX requires a nonempty password.'
+    }
+}
+if ($null -eq $effectivePfxPassword) {
+    $effectivePfxPassword = ConvertTo-SecureString ([Guid]::NewGuid().ToString('N')) -AsPlainText -Force
+}
+
+function Export-TestPkcs12 {
+    param(
+        [Parameter(Mandatory)]
+        [Security.Cryptography.X509Certificates.X509Certificate2]$Certificate,
+
+        [Parameter(Mandatory)]
+        [Security.Cryptography.AsymmetricAlgorithm]$PrivateKey,
+
+        [Parameter(Mandatory)]
+        [string]$PfxPasswordText,
+
+        [Parameter(Mandatory)]
+        [string]$Profile
+    )
+
+    if ($Profile -eq 'Default') {
+        return $Certificate.Export(
+            [Security.Cryptography.X509Certificates.X509ContentType]::Pfx,
+            $PfxPasswordText)
+    }
+
+    if ($Profile -eq 'Pkcs12TripleDesSha1') {
+        $encryptionAlgorithm = [Security.Cryptography.PbeEncryptionAlgorithm]::TripleDes3KeyPkcs12
+        $hashAlgorithm = [Security.Cryptography.HashAlgorithmName]::SHA1
+        $iterationCount = 2000
+    }
+    else {
+        $encryptionAlgorithm = [Security.Cryptography.PbeEncryptionAlgorithm]::Aes256Cbc
+        $hashAlgorithm = [Security.Cryptography.HashAlgorithmName]::SHA256
+        $iterationCount = 2048
+    }
+
+    $pbeParameters = [Security.Cryptography.PbeParameters]::new(
+        $encryptionAlgorithm,
+        $hashAlgorithm,
+        $iterationCount)
+    # Bag association identifier only; independent of the selected MAC and encryption.
+    $localKeyId = $Certificate.GetCertHash()
+    $keyContents = [Security.Cryptography.Pkcs.Pkcs12SafeContents]::new()
+    $keyBag = $keyContents.AddShroudedKey($PrivateKey, $PfxPasswordText, $pbeParameters)
+    $null = $keyBag.Attributes.Add(
+        [Security.Cryptography.Pkcs.Pkcs9LocalKeyId]::new($localKeyId))
+    $certificateContents = [Security.Cryptography.Pkcs.Pkcs12SafeContents]::new()
+    $certificateBag = $certificateContents.AddCertificate($Certificate)
+    $null = $certificateBag.Attributes.Add(
+        [Security.Cryptography.Pkcs.Pkcs9LocalKeyId]::new($localKeyId))
+    $builder = [Security.Cryptography.Pkcs.Pkcs12Builder]::new()
+    $builder.AddSafeContentsUnencrypted($keyContents)
+    $builder.AddSafeContentsEncrypted($certificateContents, $PfxPasswordText, $pbeParameters)
+    $builder.SealWithMac($PfxPasswordText, $hashAlgorithm, $iterationCount)
+    return $builder.Encode()
 }
 
 $principal = New-Object Security.Principal.WindowsPrincipal(
@@ -237,8 +380,7 @@ if (
     throw "TenantId '$TenantId' does not match the tenant '$effectiveTenantId' in Setup."
 }
 $pfxPath = Join-Path ([IO.Path]::GetTempPath()) "IntunePfxImportE2E-$([Guid]::NewGuid()).pfx"
-$passwordText = [Guid]::NewGuid().ToString('N')
-$pfxPassword = ConvertTo-SecureString $passwordText -AsPlainText -Force
+$passwordText = $null
 
 try {
     if (-not [Security.Cryptography.CngKey]::Exists(
@@ -261,6 +403,7 @@ try {
         Write-Host "Reusing machine CNG key '$ProviderName\$KeyName'."
     }
 
+    $passwordText = [Net.NetworkCredential]::new('', $effectivePfxPassword).Password
     if ($Algorithm -eq 'rsa') {
         Write-Host "Generating an RSA $KeySize-bit certificate with subject '$CertificateSubject' for '$TargetUpn'..."
         $certificateKey = [Security.Cryptography.RSA]::Create()
@@ -299,11 +442,28 @@ try {
 
     $certificate = $request.CreateSelfSigned(
         [DateTimeOffset]::UtcNow.AddMinutes(-5),
-        [DateTimeOffset]::UtcNow.AddDays(7))
-    $pfxBytes = $certificate.Export(
-        [Security.Cryptography.X509Certificates.X509ContentType]::Pfx,
-        $passwordText)
+        $CertificateNotAfter)
+    Write-Host "Certificate expires at $($certificate.NotAfter.ToUniversalTime().ToString('o'))."
+    [byte[]]$pfxBytes = Export-TestPkcs12 `
+        -Certificate $certificate `
+        -PrivateKey $certificateKey `
+        -PfxPasswordText $passwordText `
+        -Profile $PfxExportProfile
+    Write-Host "Exported the temporary PFX with profile '$PfxExportProfile'."
     [IO.File]::WriteAllBytes($pfxPath, $pfxBytes)
+    if ($resolvedPfxOutputPath) {
+        $outputStream = [IO.File]::Open(
+            $resolvedPfxOutputPath, [IO.FileMode]::CreateNew,
+            [IO.FileAccess]::Write, [IO.FileShare]::None)
+        try {
+            $outputStream.Write($pfxBytes, 0, $pfxBytes.Length)
+        }
+        finally {
+            $outputStream.Dispose()
+        }
+        Write-Host "Retained PFX file: $resolvedPfxOutputPath"
+        Write-Host "PFX SHA-256 byte hash: $((Get-FileHash -LiteralPath $resolvedPfxOutputPath -Algorithm SHA256).Hash)"
+    }
 
     if ($Setup) {
         if ([string]::IsNullOrWhiteSpace($effectiveApplicationId)) {
@@ -426,7 +586,7 @@ try {
     Write-Host 'Creating the imported PFX record. UPN is inferred from the certificate SAN...'
     $record = New-IntuneUserPfxCertificate `
         -PathToPfxFile $pfxPath `
-        -PfxPassword $pfxPassword `
+        -PfxPassword $effectivePfxPassword `
         -ProviderName $ProviderName `
         -KeyName $KeyName `
         -IntendedPurpose $IntendedPurpose `

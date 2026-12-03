@@ -463,6 +463,19 @@ for Intune identity inference:
     -CertificateSubject 'CN=Intune PFX E2E Test,O=Contoso'
 ```
 
+Certificates expire seven days after the run starts by default. Use
+`-CertificateNotAfter` to set a future expiry date for either RSA or ECC
+certificates. Include an explicit time zone to avoid ambiguity:
+
+```powershell
+.\Examples\Test-IntunePfxImportE2E.ps1 `
+    -TargetUpn user@contoso.com `
+    -CertificateNotAfter '2027-01-01T00:00:00Z'
+```
+
+Past expiry dates are rejected before the script creates local or tenant
+artifacts. The script prints the generated certificate's expiry in UTC.
+
 Application onboarding and application authentication use different client
 identities, so the initial onboarding run requires two sign-ins. The script
 is intended to be dot-sourced and retains the returned setup object as
@@ -507,6 +520,68 @@ Select the certificate algorithm and its algorithm-specific settings as needed:
     -Curve nistP384
 ```
 
+The runtime chooses the temporary PFX encryption and integrity algorithms by
+default. Use `-PfxExportProfile` to make the profile explicit when testing
+platform interoperability:
+
+```powershell
+# Broad compatibility: PKCS#12 3DES with SHA-1.
+.\Examples\Test-IntunePfxImportE2E.ps1 `
+    -TargetUpn user@contoso.com `
+    -PfxExportProfile Pkcs12TripleDesSha1
+
+# Explicit modern profile: PBES2 AES-256-CBC with SHA-256.
+.\Examples\Test-IntunePfxImportE2E.ps1 `
+    -TargetUpn user@contoso.com `
+    -PfxExportProfile Pbes2Aes256Sha256
+```
+
+`Pbes2Aes256Sha256` selects AES-256-CBC encryption for both the certificate
+and private key, PBKDF2-HMAC-SHA256 for encryption-key derivation, and a SHA-256
+PKCS#12 MAC, each with 2048 iterations. AES-256-CBC is the cipher named in
+Apple's macOS 15 release notes; that statement alone does not establish
+configuration-profile importer compatibility with the complete PFX packaging.
+
+Both explicit profiles include matching `localKeyId` bag attributes to associate
+the certificate with its private key. Without these attributes, macOS can return
+a certificate chain without a usable identity even when decoding reports success.
+
+The profile controls both password-based encryption and PKCS#12 integrity
+settings; it is not only the certificate signature hash. The 3DES/SHA-1 option
+is intended for compatibility diagnosis, not as a recommendation for new
+production certificate packaging.
+
+To compare direct Mac/iOS import with Intune delivery, retain the **same PFX
+bytes submitted to Intune**, not a second export of the certificate:
+
+```powershell
+$password = Read-Host 'PFX password' -AsSecureString
+.\Examples\Test-IntunePfxImportE2E.ps1 `
+    -TargetUpn user@contoso.com `
+    -Setup $setup `
+    -PfxExportProfile Pbes2Aes256Sha256 `
+    -CertificateNotAfter '2027-01-01T00:00:00Z' `
+    -PfxOutputPath .\repro.pfx `
+    -PfxPassword $password
+```
+
+`-PfxOutputPath` requires an existing parent directory and a new filename; it
+never overwrites an existing file. The script exports once, saves those bytes
+to both the temporary import file and the persistent file, and retains the
+persistent file even if tenant import fails. Without `-PfxPassword`, an output
+path triggers a secure password prompt before machine or tenant changes.
+Supplying a `SecureString` supports noninteractive password input. Without
+either option, the original random-password, no-prompt behavior is unchanged.
+
+The output includes the persistent filename and its SHA-256 **PFX byte hash**.
+The certificate thumbprint identifies the certificate, not the PFX packaging.
+Saving the submitted bytes does not prove that the delivered/decrypted PFX on
+the device is byte-identical: hash a recovered device payload separately and
+compare its hash. Use the saved file and the same password for direct import.
+The PFX contains a private key: restrict access, transfer it securely, and
+delete it when the comparison is finished. The script never prints or saves
+the password; retain it securely, separately from the file.
+
 The imported record defaults to `smimeEncryption`. Select another supported
 purpose with `-IntendedPurpose unassigned`, `smimeSigning`, `vpn`, or `wifi`.
 
@@ -524,7 +599,8 @@ PowerShell 7, can install Graph modules, creates or reuses an Entra application,
 creates a machine key and temporary RSA or ECC PFX file, and writes an Intune
 PFX record. It uses a process-scoped Microsoft Graph SDK connection to the
 tenant selected during sign-in and disconnects that SDK context when finished.
-The temporary PFX file is deleted. After a record is submitted, the Entra
+The temporary PFX file is deleted; any requested `-PfxOutputPath` copy remains.
+After a record is submitted, the Entra
 application, machine key, Intune record, and module authentication context
 remain available because Certificate Connector processing is asynchronous. A
 newly created machine key is removed if the run fails before record submission.
