@@ -338,8 +338,9 @@ function Invoke-IntuneGraphRequest {
         TimeoutSec = 30
     }
     if ($PSBoundParameters.ContainsKey('Body')) {
-        $parameters.Body = $Body | ConvertTo-Json -Depth 8
-        $parameters.ContentType = 'application/json'
+        $json = $Body | ConvertTo-Json -Depth 8
+        $parameters.Body = [Text.Encoding]::UTF8.GetBytes($json)
+        $parameters.ContentType = 'application/json; charset=utf-8'
     }
 
     for ($attempt = 1; $attempt -le 3; $attempt++) {
@@ -1395,7 +1396,7 @@ function Get-IntuneUserPfxCertificate {
     #>
     [CmdletBinding(SupportsShouldProcess, PositionalBinding = $false)]
     param(
-        [Parameter(ValueFromPipeline)][object[]]$UserThumbprintList,
+        [Parameter(ValueFromPipeline)][Microsoft.Management.Powershell.PFXImport.Cmdlets.UserThumbprint[]]$UserThumbprintList,
         [Parameter(ValueFromPipeline)][string[]]$UserList
     )
     process {
@@ -1486,8 +1487,8 @@ function Remove-IntuneUserPfxCertificate {
     #>
     [CmdletBinding(SupportsShouldProcess, ConfirmImpact = 'Medium', DefaultParameterSetName = 'FromUserPFXCertificates', PositionalBinding = $false)]
     param(
-        [Parameter(Mandatory, ValueFromPipeline, ParameterSetName = 'FromUserPFXCertificates')][object[]]$CertificateList,
-        [Parameter(Mandatory, ValueFromPipeline, ParameterSetName = 'FromThumbprints')][object[]]$UserThumbprintList,
+        [Parameter(Mandatory, ValueFromPipeline, ParameterSetName = 'FromUserPFXCertificates')][Microsoft.Management.Services.Api.UserPFXCertificate[]]$CertificateList,
+        [Parameter(Mandatory, ValueFromPipeline, ParameterSetName = 'FromThumbprints')][Microsoft.Management.Powershell.PFXImport.Cmdlets.UserThumbprint[]]$UserThumbprintList,
         [Parameter(Mandatory, ValueFromPipeline, ParameterSetName = 'FromUsers')][string[]]$UserList
     )
     process {

@@ -419,6 +419,71 @@ Describe 'IntunePfxImport 3.0 script module' {
         }
     }
 
+    It 'routes piped UPNs and typed thumbprint filters to Get parameter types' {
+        $global:IntunePfxTestGetUris = @()
+        Mock -CommandName Invoke-RestMethod -ModuleName IntunePfxImport {
+            param($Uri)
+            if ($Uri -match '/oauth2/v2.0/token$') {
+                return [pscustomobject]@{ access_token = 'pipeline-get-token'; expires_in = 3600 }
+            }
+            $global:IntunePfxTestGetUris += $Uri
+            return [pscustomobject]@{ value = @() }
+        }
+        $secret = ConvertTo-SecureString 'pipeline-get-secret' -AsPlainText -Force
+        Set-IntuneAuthenticationToken -ClientId '11111111-1111-1111-1111-111111111111' -TenantId '22222222-2222-2222-2222-222222222222' -ClientSecret $secret -Confirm:$false
+
+        'user@contoso.com' | Get-IntuneUserPfxCertificate -ErrorAction Stop | Out-Null
+        $thumbprint = [Microsoft.Management.Powershell.PFXImport.Cmdlets.UserThumbprint]@{
+            User = 'thumbprint@contoso.com'
+            Thumbprint = 'AABBCC'
+        }
+        $thumbprint | Get-IntuneUserPfxCertificate -ErrorAction Stop | Out-Null
+
+        $global:IntunePfxTestGetUris.Count | Should -Be 2
+        [uri]::UnescapeDataString($global:IntunePfxTestGetUris[0]) | Should -Match "tolower\(userPrincipalName\) eq 'user@contoso.com'"
+        [uri]::UnescapeDataString($global:IntunePfxTestGetUris[1]) | Should -Match 'thumbprint@contoso.com.*aabbcc'
+    }
+
+    It 'routes piped UPNs, certificates, and typed thumbprints to Remove parameter sets under WhatIf' {
+        $global:IntunePfxTestRemoveUris = @()
+        Mock -CommandName Invoke-RestMethod -ModuleName IntunePfxImport {
+            param($Uri)
+            if ($Uri -match '/oauth2/v2.0/token$') {
+                return [pscustomobject]@{ access_token = 'pipeline-remove-token'; expires_in = 3600 }
+            }
+            $global:IntunePfxTestRemoveUris += $Uri
+            if ($Uri -match '/users\?') {
+                return [pscustomobject]@{ value = @([pscustomobject]@{
+                    id = '0123456789abcdef0123456789abcdef'
+                    userPrincipalName = 'user@contoso.com'
+                }) }
+            }
+            if ($Uri -match '/deviceManagement/userPfxCertificates\?') {
+                return [pscustomobject]@{ value = @([pscustomobject]@{
+                    userPrincipalName = 'user@contoso.com'
+                    thumbprint = 'abc123'
+                }) }
+            }
+            return [pscustomobject]@{ value = @() }
+        }
+        $secret = ConvertTo-SecureString 'pipeline-remove-secret' -AsPlainText -Force
+        Set-IntuneAuthenticationToken -ClientId '11111111-1111-1111-1111-111111111111' -TenantId '22222222-2222-2222-2222-222222222222' -ClientSecret $secret -Confirm:$false
+
+        'user@contoso.com' | Remove-IntuneUserPfxCertificate -WhatIf -ErrorAction Stop 6>$null
+        $certificate = New-Object Microsoft.Management.Services.Api.UserPFXCertificate
+        $certificate.UserPrincipalName = 'user@contoso.com'
+        $certificate.Thumbprint = 'abc123'
+        $certificate | Remove-IntuneUserPfxCertificate -WhatIf -ErrorAction Stop 6>$null
+        $thumbprint = [Microsoft.Management.Powershell.PFXImport.Cmdlets.UserThumbprint]@{
+            User = '0123456789abcdef0123456789abcdef'
+            Thumbprint = 'abc123'
+        }
+        $thumbprint | Remove-IntuneUserPfxCertificate -WhatIf -ErrorAction Stop 6>$null
+
+        @($global:IntunePfxTestRemoveUris | Where-Object { $_ -match '/deviceManagement/userPfxCertificates\?' }).Count | Should -Be 1
+        @($global:IntunePfxTestRemoveUris | Where-Object { $_ -match '/deviceManagement/userPfxCertificates/' }).Count | Should -Be 0
+    }
+
     It 'accepts Version 2 numeric public-key formats without opening a key under WhatIf' -TestCases @(
         @{ Format = 0; Name = 'CngBlob' },
         @{ Format = 1; Name = 'Pem' }
@@ -899,12 +964,14 @@ Describe 'IntunePfxImport 3.0 script module' {
 
     It 'serializes binary and date certificate fields for the Graph contract' {
         $global:IntunePfxTestRequestBody = $null
+        $global:IntunePfxTestRequestContentType = $null
         Mock -CommandName Invoke-RestMethod -ModuleName IntunePfxImport {
-            param($Uri, $Body)
+            param($Uri, $Body, $ContentType)
             if ($Uri -match '/oauth2/v2.0/token$') {
                 return [pscustomobject]@{ access_token = 'serialization-token'; expires_in = 3600 }
             }
             $global:IntunePfxTestRequestBody = $Body
+            $global:IntunePfxTestRequestContentType = $ContentType
             return [pscustomobject]@{ id = 'created-certificate' }
         }
         $secret = ConvertTo-SecureString ([Guid]::NewGuid().ToString('N')) -AsPlainText -Force
@@ -916,19 +983,24 @@ Describe 'IntunePfxImport 3.0 script module' {
             expirationDateTime = $start.AddDays(1)
             encryptedPfxBlob = [byte[]](1, 2, 3, 255)
             encryptedPfxPassword = 'AQ=='
+            providerName = "Org$([char]0x00e9)"
         }
 
         Set-IntuneAuthenticationToken -ClientId '11111111-1111-1111-1111-111111111111' -TenantId '22222222-2222-2222-2222-222222222222' -ClientSecret $secret -Confirm:$false
         Import-IntuneUserPfxCertificate -CertificateList $certificate -Confirm:$false | Out-Null
-        $requestBody = $global:IntunePfxTestRequestBody | ConvertFrom-Json
+        ($global:IntunePfxTestRequestBody -is [byte[]]) | Should -BeTrue
+        $global:IntunePfxTestRequestContentType | Should -Be 'application/json; charset=utf-8'
+        $json = [Text.Encoding]::UTF8.GetString($global:IntunePfxTestRequestBody)
+        $requestBody = $json | ConvertFrom-Json
 
         if ($requestBody.encryptedPfxBlob -ne 'AQID/w==') { throw 'encryptedPfxBlob must be serialized as Base64.' }
+        $requestBody.providerName | Should -Be "Org$([char]0x00e9)"
         if ($null -ne $requestBody.PSObject.Properties['keyAlgorithm']) { throw 'keyAlgorithm is local metadata and is not valid in the Graph request body.' }
-        if ($global:IntunePfxTestRequestBody -notmatch '"startDateTime"\s*:\s*"2025-01-02T03:04:05(\.0+)?Z"') {
-            throw "startDateTime must be serialized as ISO-8601 UTC. Body: $global:IntunePfxTestRequestBody"
+        if ($json -notmatch '"startDateTime"\s*:\s*"2025-01-02T03:04:05(\.0+)?Z"') {
+            throw "startDateTime must be serialized as ISO-8601 UTC. Body: $json"
         }
-        if ($global:IntunePfxTestRequestBody -notmatch '"expirationDateTime"\s*:\s*"2025-01-03T03:04:05(\.0+)?Z"') {
-            throw "expirationDateTime must be serialized as ISO-8601 UTC. Body: $global:IntunePfxTestRequestBody"
+        if ($json -notmatch '"expirationDateTime"\s*:\s*"2025-01-03T03:04:05(\.0+)?Z"') {
+            throw "expirationDateTime must be serialized as ISO-8601 UTC. Body: $json"
         }
     }
 
