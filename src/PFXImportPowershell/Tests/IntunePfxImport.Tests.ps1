@@ -434,6 +434,9 @@ Describe 'IntunePfxImport 3.0 script module' {
                 return [pscustomobject]@{ access_token = 'pipeline-get-token'; expires_in = 3600 }
             }
             $global:IntunePfxTestGetUris += $Uri
+            if ([uri]::UnescapeDataString($Uri) -match 'aabbcc') {
+                return [pscustomobject]@{ value = @([pscustomobject]@{ thumbprint = 'aabbcc' }) }
+            }
             return [pscustomobject]@{ value = @() }
         }
         $secret = ConvertTo-SecureString 'pipeline-get-secret' -AsPlainText -Force
@@ -514,7 +517,7 @@ Describe 'IntunePfxImport 3.0 script module' {
                 return [pscustomobject]@{ access_token = 'filter-token'; expires_in = 3600 }
             }
             $global:IntunePfxTestGetUris += $Uri
-            return [pscustomobject]@{ value = @() }
+            return [pscustomobject]@{ value = @([pscustomobject]@{ thumbprint = 'aabbcc' }) }
         }
         $secret = ConvertTo-SecureString 'filter-secret' -AsPlainText -Force
         Set-IntuneAuthenticationToken `
@@ -538,6 +541,27 @@ Describe 'IntunePfxImport 3.0 script module' {
         if ($decodedUri -match 'user-only') {
             throw 'UserList incorrectly took precedence over UserThumbprintList.'
         }
+    }
+
+    It 'reports <Case> exact thumbprint matches and emits at most the first' -TestCases @(
+        @{ Case = 'zero'; Records = @(); Message = '*No records returned*' }
+        @{ Case = 'duplicate'; Records = @(@{ id = 'first' }, @{ id = 'second' }); Message = '*Multiple records returned*' }
+    ) {
+        param($Case, $Records, $Message)
+        Mock Invoke-IntuneGraphRequest -ModuleName IntunePfxImport {
+            [pscustomobject]@{ value = @($Records | ForEach-Object { [pscustomobject]$_ }) }
+        }
+        $filter = @{ User = 'user@contoso.com'; Thumbprint = 'abc' }
+        $output = @(Get-IntuneUserPfxCertificate -UserThumbprintList $filter -ErrorAction Continue 2>&1)
+        $output[0].Exception.Message | Should -BeLike $Message
+        if ($Case -eq 'duplicate') {
+            $output.Count | Should -Be 2
+            $output[1].Id | Should -Be 'first'
+        }
+        else {
+            $output.Count | Should -Be 1
+        }
+        { Get-IntuneUserPfxCertificate -UserThumbprintList $filter -ErrorAction Stop } | Should -Throw $Message
     }
 
     Context 'Version 2 certificate creation' {
@@ -583,6 +607,9 @@ Describe 'IntunePfxImport 3.0 script module' {
             $result.IntendedPurpose | Should -Be $expectedPurpose
             [string]$result.PaddingScheme | Should -Be $expectedPadding
             $result.KeyAlgorithm | Should -Be 'rsa'
+            $result.StartDateTime | Should -Be ([DateTimeOffset]$certificate.NotBefore)
+            $result.StartDateTime.Offset | Should -Be ([DateTimeOffset]$certificate.NotBefore).Offset
+            $result.CreatedDateTime.Offset | Should -Be ([DateTimeOffset]::Now).Offset
             $paddingAlgorithm = & (Get-Module IntunePfxImport) { param($value) Get-IntuneRsaPadding $value } $expectedPadding
             $decrypted = $rsa.Decrypt([Convert]::FromBase64String($result.EncryptedPfxPassword), $paddingAlgorithm)
             [Text.Encoding]::ASCII.GetString($decrypted) | Should -Be $passwordText
@@ -592,6 +619,20 @@ Describe 'IntunePfxImport 3.0 script module' {
             $base64Result.Thumbprint | Should -Be $result.Thumbprint
             $base64Result.IntendedPurpose | Should -Be $result.IntendedPurpose
             $base64Result.PaddingScheme | Should -Be $result.PaddingScheme
+        }
+
+        It 'accepts the legacy key storage opt-in for file and Base64 RSA PFX inputs' {
+            $inputs = @(
+                @{ PathToPfxFile = $pfxPath }
+                @{ Base64EncodedPfx = [Convert]::ToBase64String($pfxBytes) }
+            )
+            foreach ($inputParameters in $inputs) {
+                $result = New-IntuneUserPfxCertificate @inputParameters -PfxPassword $password -UPN 'user@contoso.com' -KeyFilePath $publicKeyPath -UseLegacyKeyStorage
+                $result.Thumbprint | Should -Be $certificate.Thumbprint.ToLowerInvariant()
+                [Convert]::ToBase64String($result.EncryptedPfxBlob) | Should -Be ([Convert]::ToBase64String($pfxBytes))
+                $decrypted = $rsa.Decrypt([Convert]::FromBase64String($result.EncryptedPfxPassword), [Security.Cryptography.RSAEncryptionPadding]::OaepSHA512)
+                [Text.Encoding]::ASCII.GetString($decrypted) | Should -Be $passwordText
+            }
         }
 
         It 'still rejects obsolete numeric padding values' -TestCases @(@{ Padding = 1 }, @{ Padding = 2 }) {
@@ -772,6 +813,42 @@ Describe 'IntunePfxImport 3.0 script module' {
         finally {
             Remove-IntuneAuthenticationToken -Confirm:$false
         }
+    }
+
+    It 'validates a changed <Grant> credential instead of reusing the old session' -TestCases @(
+        @{ Grant = 'client_credentials'; ParameterName = 'ClientSecret'; BodyKey = 'client_secret' }
+        @{ Grant = 'password'; ParameterName = 'AdminPassword'; BodyKey = 'password' }
+    ) {
+        param($Grant, $ParameterName, $BodyKey)
+        Mock Invoke-RestMethod -ModuleName IntunePfxImport {
+            if ($Body.grant_type -ne $Grant) { throw 'Unexpected authentication flow.' }
+            if ($Body[$BodyKey] -eq 'replacement-credential') { throw 'Credential rejected.' }
+            [pscustomobject]@{ access_token = 'initial-token'; expires_in = 3600 }
+        }
+        $parameters = @{
+            ClientId = '11111111-1111-1111-1111-111111111111'
+            TenantId = '22222222-2222-2222-2222-222222222222'
+            Confirm = $false
+        }
+        if ($Grant -eq 'password') { $parameters.AdminUserName = 'admin@contoso.com' }
+        $parameters[$ParameterName] = ConvertTo-SecureString 'initial-credential' -AsPlainText -Force
+        Set-IntuneAuthenticationToken @parameters
+        $parameters[$ParameterName] = ConvertTo-SecureString 'replacement-credential' -AsPlainText -Force
+        { Set-IntuneAuthenticationToken @parameters } | Should -Throw '*Credential rejected*'
+        { Get-IntuneUserPfxCertificate } | Should -Throw '*No authentication context exists*'
+    }
+
+    It 'uses an unexpired delegated token with less than two minutes remaining' {
+        $module = Get-Module IntunePfxImport
+        $token = & $module {
+            $script:AuthContext = [pscustomobject]@{
+                AccessToken = 'valid-token'
+                ExpiresOn = [DateTimeOffset]::UtcNow.AddMinutes(1)
+                AuthenticationType = 'DeviceCode'
+            }
+            Get-IntuneAccessToken
+        }
+        $token | Should -Be 'valid-token'
     }
 
     It 'increases the device-code polling interval after slow_down' {

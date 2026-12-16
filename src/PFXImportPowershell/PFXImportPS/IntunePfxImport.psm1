@@ -221,7 +221,7 @@ function Get-IntuneAccessToken {
         throw [InvalidOperationException]::new('No token cached. First call Set-IntuneAuthenticationToken.')
     }
 
-    if ($script:AuthContext.AccessToken -and $script:AuthContext.ExpiresOn -gt [DateTimeOffset]::UtcNow.AddMinutes(2)) {
+    if ($script:AuthContext.AccessToken -and $script:AuthContext.ExpiresOn -gt [DateTimeOffset]::UtcNow) {
         return $script:AuthContext.AccessToken
     }
 
@@ -1004,7 +1004,8 @@ function Set-IntuneAuthenticationToken {
     .PARAMETER TenantId
     Tenant GUID. Required for client-secret authentication and optional for delegated authentication.
     .PARAMETER AdminUserName
-    User principal name used as a device-code login hint or with AdminPassword for legacy ROPC.
+    Account to select during device-code sign-in, or the username submitted with AdminPassword for legacy ROPC.
+    Device-code sign-in does not prefill or enforce this account.
     .PARAMETER AdminPassword
     Secure password for the legacy ROPC authentication flow.
     .PARAMETER AuthUri
@@ -1128,9 +1129,10 @@ function Set-IntuneAuthenticationToken {
 
     $authority = Get-IntuneAuthorityUri -AuthUri $AuthUri -TenantId $TenantId
     if (
+        $authenticationType -eq 'DeviceCode' -and
         $null -ne $script:AuthContext -and
         $script:AuthContext.AccessToken -and
-        $script:AuthContext.ExpiresOn -gt [DateTimeOffset]::UtcNow.AddMinutes(2) -and
+        $script:AuthContext.ExpiresOn -gt [DateTimeOffset]::UtcNow -and
         $script:AuthContext.AuthenticationType -eq $authenticationType -and
         $script:AuthContext.ClientId -eq $ClientId -and
         $script:AuthContext.TenantId -eq $TenantId -and
@@ -1144,6 +1146,7 @@ function Set-IntuneAuthenticationToken {
     }
 
     if (-not $PSCmdlet.ShouldProcess($authority, 'Acquire and cache access token for this session')) { return }
+    if ($authenticationType -ne 'DeviceCode') { $script:AuthContext = $null }
     $scope = "$($GraphUri.TrimEnd('/'))/.default"
     $tokenUri = "$authority/oauth2/v2.0/token"
     $context = [pscustomobject]@{
@@ -1180,7 +1183,7 @@ function Set-IntuneAuthenticationToken {
             throw [Security.Authentication.AuthenticationException]::new('The device-code endpoint did not return a device code.')
         }
         if ($AdminUserName) {
-            Write-Verbose "Authenticate the device-code flow as '$AdminUserName'."
+            Write-Host "Select '$AdminUserName' when signing in with the device code."
         }
         Write-Host $deviceCode.message
         $deadline = [DateTimeOffset]::UtcNow.AddSeconds([int]$deviceCode.expires_in)
@@ -1231,7 +1234,7 @@ function New-IntuneUserPfxCertificate {
     .SYNOPSIS
     Creates a userPFXCertificate object for Graph import.
     .DESCRIPTION
-    Loads the PFX with EphemeralKeySet, detects rsa, ecc, or unknown, and encrypts its password with a CNG key or exported public key.
+    Loads the PFX with EphemeralKeySet by default, detects rsa, ecc, or unknown, and encrypts its password with a CNG key or exported public key.
     ProviderName and KeyName are remembered for later calls in the same module session, matching Version 2 behavior.
     KeyAlgorithm is local diagnostic metadata and is not sent to Microsoft Graph.
     .PARAMETER PathToPfxFile
@@ -1252,6 +1255,9 @@ function New-IntuneUserPfxCertificate {
     RSA OAEP padding scheme used to encrypt the PFX password. Version 2 names and numeric values remain accepted; None (0) is an alias for OaepSha512.
     .PARAMETER KeyFilePath
     Public key file exported by Export-IntunePublicKey, in CNG blob or PEM format.
+    .PARAMETER UseLegacyKeyStorage
+    Loads the PFX with DefaultKeySet, matching Version 2. Use only if needed for
+    compatibility: Windows may store the private key on disk during the load.
     .EXAMPLE
     New-IntuneUserPfxCertificate -PathToPfxFile .\user.pfx -PfxPassword $password -UPN user@contoso.com -ProviderName 'Microsoft Software Key Storage Provider' -KeyName PfxImportKey
     #>
@@ -1265,7 +1271,8 @@ function New-IntuneUserPfxCertificate {
         [Parameter(Position = 5)][string]$KeyName,
         [Parameter(Position = 6)][object]$IntendedPurpose = 'unassigned',
         [Parameter(Position = 7)][object]$PaddingScheme = 'OaepSha512',
-        [Parameter(Position = 8)][string]$KeyFilePath
+        [Parameter(Position = 8)][string]$KeyFilePath,
+        [switch]$UseLegacyKeyStorage
     )
 
     $IntendedPurpose = ConvertTo-IntuneIntendedPurposeName -Value $IntendedPurpose
@@ -1297,11 +1304,17 @@ function New-IntuneUserPfxCertificate {
     else {
         $pfxData = [Convert]::FromBase64String($Base64EncodedPfx)
     }
+    $keyStorageFlags = if ($UseLegacyKeyStorage) {
+        [Security.Cryptography.X509Certificates.X509KeyStorageFlags]::DefaultKeySet
+    }
+    else {
+        [Security.Cryptography.X509Certificates.X509KeyStorageFlags]::EphemeralKeySet
+    }
     try {
         $certificate = [Security.Cryptography.X509Certificates.X509Certificate2]::new(
             $pfxData,
             $PfxPassword,
-            [Security.Cryptography.X509Certificates.X509KeyStorageFlags]::EphemeralKeySet)
+            $keyStorageFlags)
     }
     catch [Security.Cryptography.CryptographicException] {
         throw [ArgumentException]::new('Could not load the PFX. Verify that the PFX data and password are valid.', $_.Exception)
@@ -1312,8 +1325,8 @@ function New-IntuneUserPfxCertificate {
     try {
         $thumbprint = $certificate.Thumbprint.ToLowerInvariant()
         $oid = $certificate.PublicKey.Oid.Value
-        $startDateTime = [DateTimeOffset]$certificate.NotBefore.ToUniversalTime()
-        $expirationDateTime = [DateTimeOffset]$certificate.NotAfter.ToUniversalTime()
+        $startDateTime = [DateTimeOffset]$certificate.NotBefore
+        $expirationDateTime = [DateTimeOffset]$certificate.NotAfter
         $passwordBytes = ConvertTo-PasswordBytes -SecureString $PfxPassword
         $encryptedPassword = Invoke-IntunePasswordEncryption -PasswordBytes $passwordBytes -ProviderName $ProviderName -KeyName $KeyName -KeyFilePath $KeyFilePath -PaddingScheme $PaddingScheme
         if ($null -eq $encryptedPassword) {
@@ -1342,8 +1355,8 @@ function New-IntuneUserPfxCertificate {
         $true)
     $result.EncryptedPfxPassword = [Convert]::ToBase64String($encryptedPassword)
     $result.EncryptedPfxBlob = $pfxData
-    $result.CreatedDateTime = [DateTimeOffset]::UtcNow
-    $result.LastModifiedDateTime = [DateTimeOffset]::UtcNow
+    $result.CreatedDateTime = [DateTimeOffset]::Now
+    $result.LastModifiedDateTime = [DateTimeOffset]::Now
     $result | Add-Member -NotePropertyName KeyAlgorithm -NotePropertyValue $keyAlgorithm
     return $result
 }
@@ -1405,7 +1418,9 @@ function Get-IntuneUserPfxCertificate {
             }
         }
         else { $queries = @('deviceManagement/userPfxCertificates') }
-        foreach ($query in $queries) {
+        :lookup foreach ($query in $queries) {
+            $firstMatch = $null
+            $matchCount = 0
             do {
                 try {
                     $response = Invoke-IntuneGraphRequest -Method Get -Path $query
@@ -1413,14 +1428,35 @@ function Get-IntuneUserPfxCertificate {
                 catch {
                     if ((-not $UserThumbprintList -and -not $UserList) -or $null -eq $script:AuthContext) { throw }
                     $PSCmdlet.WriteError($_)
-                    break
+                    continue lookup
                 }
-                foreach ($certificate in @($response.value)) {
-                    Write-Output (ConvertFrom-IntuneUserPfxResponse -Certificate $certificate)
+                foreach ($certificate in $response.value) {
+                    if ($UserThumbprintList) {
+                        $matchCount++
+                        if ($matchCount -eq 1) { $firstMatch = $certificate }
+                        else { break }
+                    }
+                    else {
+                        Write-Output (ConvertFrom-IntuneUserPfxResponse -Certificate $certificate)
+                    }
                 }
                 $nextLink = $response.PSObject.Properties['@odata.nextLink']
                 $query = if ($null -ne $nextLink) { $nextLink.Value } else { $null }
-            } while (-not [string]::IsNullOrWhiteSpace($query))
+            } while ($matchCount -lt 2 -and -not [string]::IsNullOrWhiteSpace($query))
+
+            if ($UserThumbprintList) {
+                if ($matchCount -ne 1) {
+                    $message = if ($matchCount -eq 0) { 'No records returned for the user and thumbprint.' } else { 'Multiple records returned for the user and thumbprint.' }
+                    $PSCmdlet.WriteError([Management.Automation.ErrorRecord]::new(
+                        [InvalidOperationException]::new($message),
+                        'IntunePfxImportUnexpectedMatchCount',
+                        [Management.Automation.ErrorCategory]::InvalidResult,
+                        $UserThumbprintList))
+                }
+                if ($matchCount -gt 0) {
+                    Write-Output (ConvertFrom-IntuneUserPfxResponse -Certificate $firstMatch)
+                }
+            }
         }
     }
 }

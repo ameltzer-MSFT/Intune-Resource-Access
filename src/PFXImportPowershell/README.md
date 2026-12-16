@@ -269,9 +269,10 @@ Set-IntuneAuthenticationToken `
     -ClientSecret $clientSecret
 ```
 
-For device-code authentication, omit `ClientSecret`. `AdminUserName` is an
-operator login hint. Username/password authentication remains available for
-existing ROPC integrations but is discouraged.
+For device-code authentication, omit `ClientSecret`. If you supply
+`AdminUserName`, the cmdlet reminds you which account to select; it does not
+prefill or enforce the browser account. Username/password authentication
+remains available for existing ROPC integrations but is discouraged.
 
 ```powershell
 Set-IntuneAuthenticationToken `
@@ -290,10 +291,11 @@ Do not store new secrets in the manifest--use `-Setup` or command-line
 
 Run `Remove-IntuneAuthenticationToken` when finished. Authentication state is
 kept only in the current module session. Repeated
-`Set-IntuneAuthenticationToken` calls with the same application, tenant, cloud,
-and authentication mode reuse the valid cached token instead of prompting
-again. Run `Remove-IntuneAuthenticationToken` first when a new sign-in is
-required.
+device-code sign-ins with the same application, tenant, cloud, and username
+reuse the valid cached token instead of prompting again. Run
+`Remove-IntuneAuthenticationToken` first to force a new device-code sign-in.
+Calling `Set-IntuneAuthenticationToken` with a client secret or password
+validates the credential again. Other cmdlets reuse the current session token.
 
 ## CNG encryption key
 
@@ -337,8 +339,14 @@ PEM content is detected regardless of file extension. Public CNG blobs use
 
 ## Create, import, verify, and remove
 
-The module loads PFX data with `EphemeralKeySet`; it does not install the PFX
-private key into a certificate store. PFX passwords must contain only ASCII
+By default, the module loads PFX data with `EphemeralKeySet` and does not
+persist the private key. If an existing workflow requires Version 2 key storage
+behavior, pass `-UseLegacyKeyStorage` to `New-IntuneUserPfxCertificate`.
+This uses `DefaultKeySet` for either file or Base64 input and may store the
+private key on disk during loading. Leave the switch off unless needed for
+compatibility.
+
+PFX passwords must contain only ASCII
 characters because the Certificate Connector decodes the decrypted password as
 ASCII.
 
