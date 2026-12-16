@@ -147,18 +147,6 @@ Initialize-IntunePfxImportApplication `
     -ValidateOnly
 ```
 
-For GCC High, use the matching endpoints during onboarding and authentication:
-
-```powershell
-$setup = Initialize-IntunePfxImportApplication `
-    -AuthenticationMode Both `
-    -AuthUri 'login.microsoftonline.us' `
-    -GraphUri 'https://graph.microsoft.us' `
-    -ConnectGraph
-
-Set-IntuneAuthenticationToken -Setup $setup
-```
-
 ## Authentication options
 
 Pass `-Setup` from onboarding or supply the app settings directly.
@@ -359,12 +347,16 @@ Select the certificate algorithm and its algorithm-specific settings as needed:
 
 ### Compare PFX packaging across platforms
 
-The runtime chooses the default export profile. For compatibility testing,
-`-PfxExportProfile` accepts `Pbes2Aes256Sha256` (AES-256-CBC, PBKDF2-HMAC-SHA256,
-and SHA-256 PKCS#12 MAC) or `Pkcs12TripleDesSha1` (legacy diagnosis only).
-Both profiles set matching `localKeyId` attributes to link the certificate and
-private key. The cipher alone does not establish macOS profile-import
-compatibility.
+`-PfxExportProfile` accepts:
+
+| Value | Export settings |
+| --- | --- |
+| `Default` | Runtime-selected settings. |
+| `Pkcs12TripleDesSha1` | PKCS#12 3DES encryption and a SHA-1 MAC. |
+| `Pbes2Aes256Sha256` | AES-256-CBC encryption, PBKDF2-HMAC-SHA256, and a SHA-256 PKCS#12 MAC. |
+
+Both explicit profiles set matching `localKeyId` attributes to link the
+certificate and private key.
 
 To compare direct Mac/iOS import with Intune delivery, retain the **same PFX
 bytes submitted to Intune**, not a second export of the certificate:
@@ -374,7 +366,7 @@ $password = Read-Host 'PFX password' -AsSecureString
 .\Examples\Test-IntunePfxImportE2E.ps1 `
     -TargetUpn user@contoso.com `
     -Setup $setup `
-    -PfxExportProfile Pbes2Aes256Sha256 `
+    -PfxExportProfile Pkcs12TripleDesSha1 `
     -CertificateNotAfter '2027-01-01T00:00:00Z' `
     -PfxOutputPath .\repro.pfx `
     -PfxPassword $password
