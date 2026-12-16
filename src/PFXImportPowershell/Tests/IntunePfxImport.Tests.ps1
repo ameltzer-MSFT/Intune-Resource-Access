@@ -732,7 +732,7 @@ Describe 'IntunePfxImport 3.0 script module' {
                 RedirectUri = 'https://login.microsoftonline.com/common/oauth2/nativeclient'
             }
         }
-        Set-IntuneAuthenticationToken -Setup $setup -Confirm:$false
+        Set-IntuneAuthenticationToken -Setup $setup -UseDeviceCode -Confirm:$false
 
         if ($global:IntunePfxTestDevicePoll -ne 2) { throw 'Device-code authentication did not continue after authorization_pending.' }
     }
@@ -753,7 +753,7 @@ Describe 'IntunePfxImport 3.0 script module' {
             throw [InvalidOperationException]::new('Device-code connection failed.')
         }
 
-        { Set-IntuneAuthenticationToken -ClientId '11111111-1111-1111-1111-111111111111' -TenantId '22222222-2222-2222-2222-222222222222' -Confirm:$false } |
+        { Set-IntuneAuthenticationToken -ClientId '11111111-1111-1111-1111-111111111111' -TenantId '22222222-2222-2222-2222-222222222222' -UseDeviceCode -Confirm:$false } |
             Should -Throw '*Device-code connection failed.*'
         Assert-MockCalled -CommandName Invoke-RestMethod -ModuleName IntunePfxImport -Times 1 -Exactly -ParameterFilter {
             $Uri -match '/token$'
@@ -772,7 +772,7 @@ Describe 'IntunePfxImport 3.0 script module' {
             }
             [pscustomobject]@{ access_token = 'tenantless-token'; expires_in = 3600 }
         }
-        Set-IntuneAuthenticationToken -ClientId '11111111-1111-1111-1111-111111111111' -Confirm:$false
+        Set-IntuneAuthenticationToken -ClientId '11111111-1111-1111-1111-111111111111' -UseDeviceCode -Confirm:$false
         Assert-MockCalled -CommandName Invoke-RestMethod -ModuleName IntunePfxImport -Times 1 -Exactly -ParameterFilter {
             $Uri -eq 'https://login.microsoftonline.com/organizations/oauth2/v2.0/token'
         }
@@ -800,6 +800,7 @@ Describe 'IntunePfxImport 3.0 script module' {
         $parameters = @{
             ClientId = '11111111-1111-1111-1111-111111111111'
             TenantId = '22222222-2222-2222-2222-222222222222'
+            UseDeviceCode = $true
             Confirm = $false
         }
         try {
@@ -815,14 +816,10 @@ Describe 'IntunePfxImport 3.0 script module' {
         }
     }
 
-    It 'validates a changed <Grant> credential instead of reusing the old session' -TestCases @(
-        @{ Grant = 'client_credentials'; ParameterName = 'ClientSecret'; BodyKey = 'client_secret' }
-        @{ Grant = 'password'; ParameterName = 'AdminPassword'; BodyKey = 'password' }
-    ) {
-        param($Grant, $ParameterName, $BodyKey)
+    It 'validates a changed client secret instead of reusing the old session' {
         Mock Invoke-RestMethod -ModuleName IntunePfxImport {
-            if ($Body.grant_type -ne $Grant) { throw 'Unexpected authentication flow.' }
-            if ($Body[$BodyKey] -eq 'replacement-credential') { throw 'Credential rejected.' }
+            if ($Body.grant_type -ne 'client_credentials') { throw 'Unexpected authentication flow.' }
+            if ($Body.client_secret -eq 'replacement-credential') { throw 'Credential rejected.' }
             [pscustomobject]@{ access_token = 'initial-token'; expires_in = 3600 }
         }
         $parameters = @{
@@ -830,10 +827,83 @@ Describe 'IntunePfxImport 3.0 script module' {
             TenantId = '22222222-2222-2222-2222-222222222222'
             Confirm = $false
         }
-        if ($Grant -eq 'password') { $parameters.AdminUserName = 'admin@contoso.com' }
-        $parameters[$ParameterName] = ConvertTo-SecureString 'initial-credential' -AsPlainText -Force
+        $parameters.ClientSecret = ConvertTo-SecureString 'initial-credential' -AsPlainText -Force
         Set-IntuneAuthenticationToken @parameters
-        $parameters[$ParameterName] = ConvertTo-SecureString 'replacement-credential' -AsPlainText -Force
+        $parameters.ClientSecret = ConvertTo-SecureString 'replacement-credential' -AsPlainText -Force
+        { Set-IntuneAuthenticationToken @parameters } | Should -Throw '*Credential rejected*'
+        { Get-IntuneUserPfxCertificate } | Should -Throw '*No authentication context exists*'
+    }
+
+    It 'defaults to MSAL browser sign-in with a login hint and silently renews for the same account' {
+        Mock New-IntuneMsalPublicClient -ModuleName IntunePfxImport { 'msal-client' }
+        Mock Invoke-IntuneMsalSignIn -ModuleName IntunePfxImport {
+            [pscustomobject]@{ AccessToken = 'initial'; ExpiresOn = [DateTimeOffset]::UtcNow.AddHours(1); Account = 'signed-in-account' }
+        }
+        Mock Invoke-IntuneMsalSilentAuthentication -ModuleName IntunePfxImport {
+            [pscustomobject]@{ AccessToken = 'renewed'; ExpiresOn = [DateTimeOffset]::UtcNow.AddHours(1); Account = 'signed-in-account' }
+        }
+        $parameters = @{
+            ClientId = '11111111-1111-1111-1111-111111111111'
+            AdminUserName = 'admin@contoso.com'
+            AuthUri = 'login.microsoftonline.us'
+            GraphUri = 'https://graph.microsoft.us'
+            Confirm = $false
+        }
+
+        Set-IntuneAuthenticationToken @parameters
+        Set-IntuneAuthenticationToken @parameters
+        $module = Get-Module IntunePfxImport
+        & $module { $script:AuthContext.ExpiresOn = [DateTimeOffset]::MinValue }
+        (& $module { Get-IntuneAccessToken }) | Should -Be 'renewed'
+
+        $redirect = if ($PSVersionTable.PSEdition -eq 'Desktop') { 'https://login.microsoftonline.com/common/oauth2/nativeclient' } else { 'http://localhost' }
+        Should -Invoke New-IntuneMsalPublicClient -ModuleName IntunePfxImport -Times 1 -Exactly -ParameterFilter {
+            $Authority -eq 'https://login.microsoftonline.us/organizations' -and $RedirectUri -eq $redirect
+        }
+        Should -Invoke Invoke-IntuneMsalSignIn -ModuleName IntunePfxImport -Times 1 -Exactly -ParameterFilter {
+            $AdminUserName -eq 'admin@contoso.com' -and $null -eq $AdminPassword
+        }
+        Should -Invoke Invoke-IntuneMsalSilentAuthentication -ModuleName IntunePfxImport -Times 1 -Exactly -ParameterFilter {
+            $Client -eq 'msal-client' -and $Account -eq 'signed-in-account' -and $Scopes[0] -eq 'https://graph.microsoft.us/.default'
+        }
+    }
+
+    It 'requires explicit sign-in when MSAL needs user interaction' {
+        Mock New-IntuneMsalPublicClient -ModuleName IntunePfxImport { 'msal-client' }
+        Mock Invoke-IntuneMsalSignIn -ModuleName IntunePfxImport {
+            [pscustomobject]@{ AccessToken = 'initial'; ExpiresOn = [DateTimeOffset]::UtcNow.AddHours(1); Account = 'signed-in-account' }
+        }
+        Mock Invoke-IntuneMsalSilentAuthentication -ModuleName IntunePfxImport { $null }
+        $parameters = @{
+            ClientId = '11111111-1111-1111-1111-111111111111'
+            TenantId = '22222222-2222-2222-2222-222222222222'
+            Confirm = $false
+        }
+        Set-IntuneAuthenticationToken @parameters
+        & (Get-Module IntunePfxImport) { $script:AuthContext.ExpiresOn = [DateTimeOffset]::MinValue }
+
+        { Get-IntuneUserPfxCertificate } | Should -Throw '*requires sign-in again*'
+        Should -Invoke Invoke-IntuneMsalSignIn -ModuleName IntunePfxImport -Times 1 -Exactly
+
+        Set-IntuneAuthenticationToken @parameters
+        Should -Invoke Invoke-IntuneMsalSignIn -ModuleName IntunePfxImport -Times 2 -Exactly
+    }
+
+    It 'validates a changed MSAL password instead of reusing the old session' {
+        Mock New-IntuneMsalPublicClient -ModuleName IntunePfxImport { 'msal-client' }
+        Mock Invoke-IntuneMsalSignIn -ModuleName IntunePfxImport {
+            if ($AdminPassword.Length -ne 7) { throw 'Credential rejected.' }
+            [pscustomobject]@{ AccessToken = 'initial'; ExpiresOn = [DateTimeOffset]::UtcNow.AddHours(1); Account = 'signed-in-account' }
+        }
+        $parameters = @{
+            ClientId = '11111111-1111-1111-1111-111111111111'
+            AdminUserName = 'admin@contoso.com'
+            AdminPassword = ConvertTo-SecureString 'initial' -AsPlainText -Force
+            Confirm = $false
+        }
+        Set-IntuneAuthenticationToken @parameters
+        $parameters.AdminPassword = ConvertTo-SecureString 'replacement' -AsPlainText -Force
+
         { Set-IntuneAuthenticationToken @parameters } | Should -Throw '*Credential rejected*'
         { Get-IntuneUserPfxCertificate } | Should -Throw '*No authentication context exists*'
     }
@@ -901,6 +971,7 @@ Describe 'IntunePfxImport 3.0 script module' {
         Set-IntuneAuthenticationToken `
             -ClientId '11111111-1111-1111-1111-111111111111' `
             -TenantId '22222222-2222-2222-2222-222222222222' `
+            -UseDeviceCode `
             -Confirm:$false
 
         if (
@@ -2012,6 +2083,7 @@ finally $($mainTry.Finally.Extent.Text)
             $preserved.ResourceAccess[0].Id | Should -Be 'other-role'
         }
         $updated.PublicClient.RedirectUris | Should -Contain 'https://login.microsoftonline.com/common/oauth2/nativeclient'
+        $updated.PublicClient.RedirectUris | Should -Contain 'http://localhost'
         if ($PublicClientPresent) {
             $updated.PublicClient.RedirectUris | Should -Contain 'https://localhost/existing'
         }

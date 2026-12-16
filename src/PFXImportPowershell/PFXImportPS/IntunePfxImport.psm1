@@ -68,6 +68,7 @@ $script:AuthContext = $null
 $script:CommercialAuthUri = 'login.microsoftonline.com'
 $script:CommercialGraphUri = 'https://graph.microsoft.com'
 $script:DefaultRedirectUri = 'https://login.microsoftonline.com/common/oauth2/nativeclient'
+$script:LoopbackRedirectUri = 'http://localhost'
 $script:DefaultProviderName = $null
 $script:DefaultKeyName = $null
 
@@ -213,6 +214,56 @@ function Get-IntuneAuthorityUri {
     return "https://$hostName/$tenant"
 }
 
+function New-IntuneMsalPublicClient {
+    param([string]$ClientId, [string]$Authority, [string]$RedirectUri)
+
+    if ($null -eq ('Microsoft.Identity.Client.PublicClientApplicationBuilder' -as [type])) {
+        $graphModule = Get-Module Microsoft.Graph.Authentication | Select-Object -First 1
+        if ($null -eq $graphModule) {
+            $graphModule = Get-Module Microsoft.Graph.Authentication -ListAvailable | Sort-Object Version -Descending | Select-Object -First 1
+            if ($null -eq $graphModule) {
+                throw [InvalidOperationException]::new("MSAL is required for this sign-in. Run 'Install-Module Microsoft.Graph.Authentication -Scope CurrentUser' in this PowerShell edition. For delegated sign-in without MSAL, use -UseDeviceCode if your tenant permits it.")
+            }
+            Import-Module -Name $graphModule.Path -ErrorAction Stop
+        }
+        if ($null -eq ('Microsoft.Identity.Client.PublicClientApplicationBuilder' -as [type])) {
+            $assemblyPath = Join-Path $graphModule.ModuleBase "Dependencies\$($PSVersionTable.PSEdition)\Microsoft.Identity.Client.dll"
+            if (-not (Test-Path -LiteralPath $assemblyPath -PathType Leaf)) {
+                throw [InvalidOperationException]::new("Microsoft.Graph.Authentication does not include a compatible MSAL assembly at '$assemblyPath'. Update the module in this PowerShell edition.")
+            }
+            [void][Reflection.Assembly]::LoadFrom($assemblyPath)
+        }
+    }
+
+    return [Microsoft.Identity.Client.PublicClientApplicationBuilder]::Create($ClientId).
+        WithAuthority($Authority).WithRedirectUri($RedirectUri).Build()
+}
+
+function Invoke-IntuneMsalSilentAuthentication {
+    param($Client, $Account, [string[]]$Scopes)
+
+    try {
+        return $Client.AcquireTokenSilent($Scopes, $Account).ExecuteAsync().GetAwaiter().GetResult()
+    }
+    catch [Microsoft.Identity.Client.MsalUiRequiredException] {
+        return $null
+    }
+}
+
+function Invoke-IntuneMsalSignIn {
+    param($Client, [string[]]$Scopes, [string]$AdminUserName, [Security.SecureString]$AdminPassword, [uri]$RedirectUri)
+
+    if ($null -ne $AdminPassword) {
+        $request = $Client.AcquireTokenByUsernamePassword($Scopes, $AdminUserName, $AdminPassword)
+    }
+    else {
+        $useEmbeddedBrowser = $PSVersionTable.PSEdition -eq 'Desktop' -and -not $RedirectUri.IsLoopback
+        $request = $Client.AcquireTokenInteractive($Scopes).WithUseEmbeddedWebView($useEmbeddedBrowser)
+        if ($AdminUserName) { $request = $request.WithLoginHint($AdminUserName) }
+    }
+    return $request.ExecuteAsync().GetAwaiter().GetResult()
+}
+
 function Get-IntuneAccessToken {
     [CmdletBinding()]
     param()
@@ -223,6 +274,16 @@ function Get-IntuneAccessToken {
 
     if ($script:AuthContext.AccessToken -and $script:AuthContext.ExpiresOn -gt [DateTimeOffset]::UtcNow) {
         return $script:AuthContext.AccessToken
+    }
+
+    if ($script:AuthContext.AuthenticationType -in @('Interactive', 'Password')) {
+        $result = Invoke-IntuneMsalSilentAuthentication -Client $script:AuthContext.MsalClient -Account $script:AuthContext.MsalAccount -Scopes "$($script:AuthContext.GraphUri)/.default"
+        if ($null -eq $result) {
+            throw [InvalidOperationException]::new('Microsoft Entra requires sign-in again. Call Set-IntuneAuthenticationToken.')
+        }
+        $script:AuthContext.AccessToken = $result.AccessToken
+        $script:AuthContext.ExpiresOn = $result.ExpiresOn
+        return $result.AccessToken
     }
 
     if ($script:AuthContext.AuthenticationType -ne 'ClientSecret') {
@@ -1003,14 +1064,14 @@ function Set-IntuneAuthenticationToken {
     .PARAMETER ClientId
     Application (client) ID of the Entra application registration.
     .PARAMETER Setup
-    Configuration object returned by Initialize-IntunePfxImportApplication. Uses its client secret when present; otherwise uses device-code authentication.
+    Configuration object returned by Initialize-IntunePfxImportApplication. Uses its client secret when present; otherwise uses interactive browser sign-in by default.
     .PARAMETER ClientSecret
     Secure client secret for application authentication.
     .PARAMETER TenantId
     Tenant GUID. Required for client-secret authentication and optional for delegated authentication.
     .PARAMETER AdminUserName
-    Account to select during device-code sign-in, or the username submitted with AdminPassword for legacy ROPC.
-    Device-code sign-in does not prefill or enforce this account.
+    Login hint for interactive browser sign-in, or the username submitted with AdminPassword for legacy ROPC.
+    With UseDeviceCode, this is only a reminder to select the account.
     .PARAMETER AdminPassword
     Secure password for the legacy ROPC authentication flow.
     .PARAMETER AuthUri
@@ -1020,39 +1081,43 @@ function Set-IntuneAuthenticationToken {
     .PARAMETER SchemaVersion
     Microsoft Graph API version used for Intune requests. Defaults to beta.
     .PARAMETER RedirectUri
-    Registered native-client redirect URI used for delegated authentication.
+    Registered redirect URI for interactive browser sign-in. Defaults to the legacy native-client URI on Windows PowerShell and http://localhost on PowerShell 7.
+    .PARAMETER UseDeviceCode
+    Opts in to device-code sign-in instead of MSAL browser sign-in. Requires tenant policy to permit device code.
     .EXAMPLE
     Set-IntuneAuthenticationToken -ClientId $clientId -TenantId $tenantId -ClientSecret $secret
     .EXAMPLE
     Set-IntuneAuthenticationToken -Setup $setup
     .EXAMPLE
     Set-IntuneAuthenticationToken -AdminUserName admin@contoso.com
-    Uses the Version 2 manifest ClientId when present and starts delegated device-code authentication.
+    Uses the Version 2 manifest ClientId when present and starts delegated browser sign-in.
     .EXAMPLE
     Set-IntuneAuthenticationToken
     Uses Version 2 manifest ClientId, TenantId, and ClientSecret values when configured.
     #>
-    [CmdletBinding(SupportsShouldProcess, ConfirmImpact = 'Medium', DefaultParameterSetName = 'DeviceCode')]
+    [CmdletBinding(SupportsShouldProcess, ConfirmImpact = 'Medium', DefaultParameterSetName = 'Interactive')]
     param(
         [Parameter(ParameterSetName = 'ClientSecret')]
         [Parameter(ParameterSetName = 'Password')]
-        [Parameter(ParameterSetName = 'DeviceCode')]
+        [Parameter(ParameterSetName = 'Interactive')]
         [ValidatePattern('^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$')][string]$ClientId,
         [Parameter(Mandatory, Position = 0, ParameterSetName = 'Setup')]
         [ValidateNotNull()][psobject]$Setup,
         [Parameter(Mandatory, ParameterSetName = 'ClientSecret')]
         [Parameter(ParameterSetName = 'Password')]
-        [Parameter(ParameterSetName = 'DeviceCode')]
+        [Parameter(ParameterSetName = 'Interactive')]
         [ValidatePattern('^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$')][string]$TenantId,
         [Parameter(ParameterSetName = 'ClientSecret', Mandatory)][Security.SecureString]$ClientSecret,
         [Parameter(ParameterSetName = 'Password', Mandatory)]
-        [Parameter(ParameterSetName = 'DeviceCode')]
+        [Parameter(ParameterSetName = 'Interactive')]
         [ValidateNotNullOrEmpty()][string]$AdminUserName,
         [Parameter(ParameterSetName = 'Password', Mandatory)][Security.SecureString]$AdminPassword,
         [ValidateNotNullOrEmpty()][string]$AuthUri = $script:CommercialAuthUri,
         [ValidatePattern('^https://')][string]$GraphUri = $script:CommercialGraphUri,
         [ValidateNotNullOrEmpty()][string]$SchemaVersion = 'beta',
-        [ValidatePattern('^https://')][string]$RedirectUri = $script:DefaultRedirectUri
+        [ValidatePattern('^(https://|http://localhost(?=[:/]|$))')][string]$RedirectUri = $script:DefaultRedirectUri,
+        [Parameter(ParameterSetName = 'Interactive')]
+        [Parameter(ParameterSetName = 'Setup')][switch]$UseDeviceCode
     )
 
     $authenticationType = $PSCmdlet.ParameterSetName
@@ -1085,7 +1150,10 @@ function Set-IntuneAuthenticationToken {
         if ($authenticationMode -eq 'ClientSecret' -and $null -eq $ClientSecret) {
             throw [ArgumentException]::new('Setup requires a client secret. Run Initialize-IntunePfxImportApplication with -CreateClientSecret, or provide explicit authentication parameters.')
         }
-        $authenticationType = if ($null -ne $ClientSecret) { 'ClientSecret' } else { 'DeviceCode' }
+        if ($UseDeviceCode -and $null -ne $ClientSecret) {
+            throw [ArgumentException]::new('UseDeviceCode cannot be combined with a setup object that has a client secret.')
+        }
+        $authenticationType = if ($null -ne $ClientSecret) { 'ClientSecret' } else { 'Interactive' }
     }
     else {
         if ([string]::IsNullOrWhiteSpace($ClientId)) {
@@ -1112,7 +1180,7 @@ function Set-IntuneAuthenticationToken {
             if (-not [string]::IsNullOrWhiteSpace($legacyValue)) { $RedirectUri = $legacyValue }
         }
 
-        if ($authenticationType -eq 'DeviceCode' -and [string]::IsNullOrWhiteSpace($AdminUserName)) {
+        if ($authenticationType -eq 'Interactive' -and -not $UseDeviceCode -and [string]::IsNullOrWhiteSpace($AdminUserName)) {
             $legacySecret = Get-IntuneLegacyConfigurationValue -Configuration $legacyConfiguration -Name 'ClientSecret'
             if ($legacySecret -is [Security.SecureString]) {
                 $ClientSecret = $legacySecret
@@ -1125,32 +1193,42 @@ function Set-IntuneAuthenticationToken {
         }
     }
 
+    if ($UseDeviceCode) { $authenticationType = 'DeviceCode' }
     if ([string]::IsNullOrWhiteSpace($ClientId)) {
         throw [ArgumentException]::new('ClientId is required. Pass -ClientId, use -Setup, or configure ClientId in the Version 2 compatibility PrivateData block.')
     }
     if ($authenticationType -eq 'ClientSecret' -and [string]::IsNullOrWhiteSpace($TenantId)) {
         throw [ArgumentException]::new('TenantId is required for client-secret authentication.')
     }
+    if ($authenticationType -eq 'Interactive' -and $PSVersionTable.PSEdition -ne 'Desktop') {
+        if (-not $PSBoundParameters.ContainsKey('RedirectUri') -and $RedirectUri -eq $script:DefaultRedirectUri) {
+            $RedirectUri = $script:LoopbackRedirectUri
+        }
+        if (-not ([uri]$RedirectUri).IsLoopback) {
+            throw [ArgumentException]::new('PowerShell 7 browser sign-in requires a registered loopback redirect URI, such as http://localhost.')
+        }
+    }
 
     $authority = Get-IntuneAuthorityUri -AuthUri $AuthUri -TenantId $TenantId
-    if (
-        $authenticationType -eq 'DeviceCode' -and
+    $matchingSession = (
+        $authenticationType -in @('Interactive', 'DeviceCode') -and
         $null -ne $script:AuthContext -and
-        $script:AuthContext.AccessToken -and
-        $script:AuthContext.ExpiresOn -gt [DateTimeOffset]::UtcNow -and
         $script:AuthContext.AuthenticationType -eq $authenticationType -and
         $script:AuthContext.ClientId -eq $ClientId -and
         $script:AuthContext.TenantId -eq $TenantId -and
         $script:AuthContext.AdminUserName -eq $AdminUserName -and
         $script:AuthContext.Authority -eq $authority -and
         $script:AuthContext.GraphUri -eq $GraphUri.TrimEnd('/') -and
-        $script:AuthContext.SchemaVersion -eq $SchemaVersion
-    ) {
+        $script:AuthContext.SchemaVersion -eq $SchemaVersion -and
+        $script:AuthContext.RedirectUri -eq $RedirectUri
+    )
+    if ($matchingSession -and $script:AuthContext.AccessToken -and $script:AuthContext.ExpiresOn -gt [DateTimeOffset]::UtcNow) {
         Write-Verbose 'Reusing the cached Intune authentication token for this PowerShell session.'
         return
     }
 
     if (-not $PSCmdlet.ShouldProcess($authority, 'Acquire and cache access token for this session')) { return }
+    $previousContext = $script:AuthContext
     if ($authenticationType -ne 'DeviceCode') { $script:AuthContext = $null }
     $scope = "$($GraphUri.TrimEnd('/'))/.default"
     $tokenUri = "$authority/oauth2/v2.0/token"
@@ -1159,6 +1237,26 @@ function Set-IntuneAuthenticationToken {
         GraphUri = $GraphUri.TrimEnd('/'); SchemaVersion = $SchemaVersion; RedirectUri = $RedirectUri
         AuthenticationType = $authenticationType; AdminUserName = $AdminUserName
         ClientSecret = $null; AccessToken = $null; ExpiresOn = [DateTimeOffset]::MinValue
+        MsalClient = $null; MsalAccount = $null
+    }
+
+    if ($authenticationType -in @('Interactive', 'Password')) {
+        $result = $null
+        if ($matchingSession) {
+            $context.MsalClient = $previousContext.MsalClient
+            $result = Invoke-IntuneMsalSilentAuthentication -Client $context.MsalClient -Account $previousContext.MsalAccount -Scopes $scope
+        }
+        else {
+            $context.MsalClient = New-IntuneMsalPublicClient -ClientId $ClientId -Authority $authority -RedirectUri $RedirectUri
+        }
+        if ($null -eq $result) {
+            $result = Invoke-IntuneMsalSignIn -Client $context.MsalClient -Scopes $scope -AdminUserName $AdminUserName -AdminPassword $AdminPassword -RedirectUri $RedirectUri
+        }
+        $context.AccessToken = $result.AccessToken
+        $context.ExpiresOn = $result.ExpiresOn
+        $context.MsalAccount = $result.Account
+        $script:AuthContext = $context
+        return
     }
 
     if ($authenticationType -eq 'ClientSecret') {
@@ -1170,15 +1268,6 @@ function Set-IntuneAuthenticationToken {
         }
         finally { $secret = $null }
         $context.ClientSecret = $ClientSecret
-    }
-    elseif ($authenticationType -eq 'Password') {
-        $password = ConvertTo-PlainText -SecureString $AdminPassword
-        try {
-            $response = Invoke-RestMethod -Method Post -Uri $tokenUri -Body @{
-                client_id = $ClientId; username = $AdminUserName; password = $password; scope = $scope; grant_type = 'password'
-            } -ContentType 'application/x-www-form-urlencoded' -ErrorAction Stop
-        }
-        finally { $password = $null }
     }
     else {
         $deviceCode = Invoke-RestMethod -Method Post -Uri "$authority/oauth2/v2.0/devicecode" -Body @{
@@ -1221,7 +1310,7 @@ function Remove-IntuneAuthenticationToken {
     .SYNOPSIS
     Removes the module authentication context from the current session.
     .DESCRIPTION
-    Clears the cached access token and secure client-secret reference held by this module.
+    Discards this module's cached token, MSAL client and account, and secure client-secret reference.
     Call this before Set-IntuneAuthenticationToken to force a new sign-in for the
     same application and tenant.
     .EXAMPLE
@@ -1641,7 +1730,7 @@ function Test-IntunePfxApplicationConfiguration {
         [Parameter(Mandatory)]$Application,
         [Parameter(Mandatory)][object[]]$RequiredAccess,
         [Parameter(Mandatory)][ValidateSet('ClientSecret', 'PublicClient', 'Both')][string]$AuthenticationMode,
-        [Parameter(Mandatory)][string]$RedirectUri
+        [Parameter(Mandatory)][string[]]$RedirectUris
     )
 
     $currentAccess = @($Application.RequiredResourceAccess | Where-Object { $null -ne $_ -and $_.ResourceAppId -eq '00000003-0000-0000-c000-000000000000' } | ForEach-Object { $_.ResourceAccess })
@@ -1653,9 +1742,10 @@ function Test-IntunePfxApplicationConfiguration {
     }
     $publicClientNeeded = $AuthenticationMode -in @('PublicClient', 'Both')
     $redirects = if ($null -ne $Application.PublicClient) { @($Application.PublicClient.RedirectUris) } else { @() }
+    $missingRedirects = @($RedirectUris | Where-Object { $_ -notin $redirects })
     return [pscustomobject]@{
         MissingPermissions = $missingPermissions.ToArray()
-        PublicClientNeedsUpdate = $publicClientNeeded -and ((-not $Application.IsFallbackPublicClient) -or ($redirects -notcontains $RedirectUri))
+        PublicClientNeedsUpdate = $publicClientNeeded -and ((-not $Application.IsFallbackPublicClient) -or $missingRedirects.Count -gt 0)
     }
 }
 
@@ -1748,7 +1838,7 @@ function Initialize-IntunePfxImportApplication {
     .PARAMETER SchemaVersion
     Microsoft Graph API version returned for Set-IntuneAuthenticationToken.
     .PARAMETER RedirectUri
-    Native-client redirect URI configured for public-client authentication.
+    Redirect URI configured for public-client authentication. By default, registers both the legacy native-client URI and http://localhost.
     .PARAMETER CreateClientSecret
     Creates an application client secret and returns its one-time value as a SecureString.
     .EXAMPLE
@@ -1764,7 +1854,7 @@ function Initialize-IntunePfxImportApplication {
         [ValidateNotNullOrEmpty()][string]$AuthUri = $script:CommercialAuthUri,
         [ValidatePattern('^https://')][string]$GraphUri = $script:CommercialGraphUri,
         [ValidateNotNullOrEmpty()][string]$SchemaVersion = 'beta',
-        [ValidatePattern('^https://')][string]$RedirectUri = $script:DefaultRedirectUri,
+        [ValidatePattern('^(https://|http://localhost(?=[:/]|$))')][string]$RedirectUri = $script:DefaultRedirectUri,
         [switch]$CreateClientSecret,
         [switch]$ValidateOnly,
         [switch]$ConnectGraph
@@ -1773,6 +1863,7 @@ function Initialize-IntunePfxImportApplication {
     if ($CreateClientSecret -and $AuthenticationMode -eq 'PublicClient') {
         throw [ArgumentException]::new('CreateClientSecret requires AuthenticationMode ClientSecret or Both.')
     }
+    $redirectUris = if ($PSBoundParameters.ContainsKey('RedirectUri')) { @($RedirectUri) } else { @($RedirectUri, $script:LoopbackRedirectUri) }
 
     $requiredCommands = @('Get-MgContext', 'Get-MgServicePrincipal', 'Get-MgApplication', 'New-MgApplication', 'Update-MgApplication', 'New-MgServicePrincipal')
     foreach ($command in $requiredCommands) {
@@ -1857,14 +1948,14 @@ function Initialize-IntunePfxImportApplication {
         }
         if ($AuthenticationMode -in @('PublicClient', 'Both')) {
             $newApplicationParameters.IsFallbackPublicClient = $true
-            $newApplicationParameters.PublicClient = @{ RedirectUris = @($RedirectUri) }
+            $newApplicationParameters.PublicClient = @{ RedirectUris = @($redirectUris) }
         }
         $application = @(New-IntuneMgApplication -Parameters $newApplicationParameters)
         $changes.Add('ApplicationCreated')
     }
     else {
         $application = $application[0]
-        $configuration = Test-IntunePfxApplicationConfiguration -Application $application -RequiredAccess $requiredAccess -AuthenticationMode $AuthenticationMode -RedirectUri $RedirectUri
+        $configuration = Test-IntunePfxApplicationConfiguration -Application $application -RequiredAccess $requiredAccess -AuthenticationMode $AuthenticationMode -RedirectUris $redirectUris
         if ($configuration.MissingPermissions.Count -gt 0) { $changes.Add('RequiredResourceAccess') }
         if ($configuration.PublicClientNeedsUpdate) { $changes.Add('PublicClient') }
         if ($changes.Count -gt 0 -and -not $ValidateOnly) {
@@ -1875,7 +1966,7 @@ function Initialize-IntunePfxImportApplication {
                 }
                 if ($AuthenticationMode -in @('PublicClient', 'Both')) {
                     $updateParameters.IsFallbackPublicClient = $true
-                    $redirects = @($RedirectUri)
+                    $redirects = @($redirectUris)
                     if ($null -ne $application.PublicClient) { $redirects += $application.PublicClient.RedirectUris }
                     $updateParameters.PublicClient = @{ RedirectUris = @($redirects | Select-Object -Unique) }
                 }

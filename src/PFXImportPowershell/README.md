@@ -104,8 +104,9 @@ Set-IntuneAuthenticationToken -Setup $setup
   connection exists.
 - Validates that the Graph SDK context matches `-TenantId` when one is supplied.
 - Reuses one exact display-name match or creates a single-tenant application.
-- Configures the required delegated Microsoft Graph permissions, public-client
-  flow, and native-client redirect URI.
+- Configures the required Microsoft Graph permissions for the selected
+  authentication mode. For public clients it registers the legacy native-client
+  and `http://localhost` redirect URIs by default.
 - Creates the application's service principal when it does not exist.
 - Returns a setup object containing the client ID, tenant ID, cloud endpoints,
   authentication settings, and admin-consent URL.
@@ -128,10 +129,11 @@ Admins who prefer portal configuration can keep the Version 2 setup workflow:
 1. Follow [Quickstart: Register an application with the Microsoft identity
    platform](https://learn.microsoft.com/entra/identity-platform/quickstart-register-app)
    and create a single-tenant application.
-2. For interactive device-code authentication, add the **Mobile and desktop
-   applications** platform, use
-   `https://login.microsoftonline.com/common/oauth2/nativeclient` as the
-   redirect URI, and enable public-client flows.
+2. For interactive browser authentication, add the **Mobile and desktop
+   applications** platform and enable public-client flows. Register
+   `https://login.microsoftonline.com/common/oauth2/nativeclient` for legacy
+   Windows PowerShell browser sign-in and `http://localhost` for PowerShell 7
+   browser sign-in. Register both if you use both editions.
 3. Add delegated Microsoft Graph permissions
    `DeviceManagementConfiguration.ReadWrite.All`, `User.Read.All`, and
    `User.Read`.
@@ -140,6 +142,7 @@ Admins who prefer portal configuration can keep the Version 2 setup workflow:
    authenticate:
 
 ```powershell
+Install-Module Microsoft.Graph.Authentication -Scope CurrentUser
 Import-Module .\PFXImportPS\IntunePfxImport.psd1
 
 Set-IntuneAuthenticationToken `
@@ -201,9 +204,8 @@ These are different identities:
 - **Target UPN** -- the existing Entra user that receives the imported
   certificate record.
 
-`-UPN` does not control authentication. It must identify a user in the tenant
-where the operator authenticated. It can be omitted when the PFX certificate
-contains a UPN or email Subject Alternative Name.
+`-UPN` is required and does not control authentication. It must identify a user
+in the tenant where the operator authenticated.
 
 Validate the target before import:
 
@@ -269,10 +271,11 @@ Set-IntuneAuthenticationToken `
     -ClientSecret $clientSecret
 ```
 
-For device-code authentication, omit `ClientSecret`. If you supply
-`AdminUserName`, the cmdlet reminds you which account to select; it does not
-prefill or enforce the browser account. Username/password authentication
-remains available for existing ROPC integrations but is discouraged.
+For interactive browser authentication, omit `ClientSecret`. Install
+`Microsoft.Graph.Authentication` in the PowerShell edition you use if you
+haven't already. The module uses the prebuilt MSAL library shipped with the
+Graph SDK; it doesn't require a build or use your Graph SDK sign-in session.
+`AdminUserName` is passed as a browser login hint, not an account restriction.
 
 ```powershell
 Set-IntuneAuthenticationToken `
@@ -280,6 +283,17 @@ Set-IntuneAuthenticationToken `
     -TenantId '<tenant-id>' `
     -AdminUserName admin@contoso.com
 ```
+
+PowerShell 7 uses the system browser and requires a registered loopback
+redirect URI (normally `http://localhost`). Windows PowerShell 5.1 can use the
+legacy native-client redirect URI. `Initialize-IntunePfxImportApplication`
+registers both by default. For an existing app, add `http://localhost` before
+using it with PowerShell 7, or rerun onboarding to add the missing redirect.
+
+Use `-UseDeviceCode` explicitly when a local browser is unavailable and your
+tenant permits device-code sign-in. In this mode `AdminUserName` is only a
+reminder, and expired sessions require sign-in again. The legacy
+`-AdminPassword` flow remains available, but does not support MFA.
 
 Version 2 manifest `PrivateData` keys remain as a migration fallback:
 `ClientId`, `ClientSecret`, `TenantId`, `AuthURI`, `GraphURI`,
@@ -290,10 +304,12 @@ Do not store new secrets in the manifest--use `-Setup` or command-line
 `SecureString` input.
 
 Run `Remove-IntuneAuthenticationToken` when finished. Authentication state is
-kept only in the current module session. Repeated
-device-code sign-ins with the same application, tenant, cloud, and username
-reuse the valid cached token instead of prompting again. Run
-`Remove-IntuneAuthenticationToken` first to force a new device-code sign-in.
+kept only in the current module session. Repeated interactive or device-code
+sign-ins with matching settings reuse a valid cached token. MSAL renews
+interactive tokens silently when possible. If Entra requires interaction,
+call `Set-IntuneAuthenticationToken` again; Graph cmdlets do not open the
+browser. Run `Remove-IntuneAuthenticationToken` first to discard the cached
+session and start a new sign-in.
 Calling `Set-IntuneAuthenticationToken` with a client secret or password
 validates the credential again. Other cmdlets reuse the current session token.
 
@@ -330,6 +346,7 @@ Export-IntunePublicKey `
 $record = New-IntuneUserPfxCertificate `
     -PathToPfxFile .\user.pfx `
     -PfxPassword $pfxPassword `
+    -UPN user@contoso.com `
     -KeyFilePath .\PfxImportKey.pem
 ```
 
@@ -428,11 +445,9 @@ support are Version 3 extensions.
 `New-IntuneUserPfxCertificate` requires `-UPN`, as in Version 2. The cmdlet
 does not infer the target user from the certificate.
 
-Unlike Version 2's MSAL-based delegated sign-in, Version 3 does not silently
-renew an expired delegated token. The cached token is reused until its actual
-expiry. A long-running delegated import can fail on requests made after that
-point; call `Set-IntuneAuthenticationToken` again before retrying failed
-records. Client-secret authentication still renews automatically.
+Like Version 2, delegated browser sign-in uses MSAL with in-memory silent
+renewal. See [Authentication options](#authentication-options) for redirect
+URI requirements and the opt-in device-code flow.
 
 ### Breaking change: sovereign-cloud manifest
 
