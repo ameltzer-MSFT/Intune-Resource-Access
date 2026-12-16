@@ -417,6 +417,11 @@ Version 3 preserves:
 inference, ECC metadata, safer path handling, bounded retries, and `WhatIf`
 support are Version 3 extensions.
 
+Version 2 required `-UPN` on `New-IntuneUserPfxCertificate`. In Version 3,
+an explicit `-UPN` still selects the target user. If omitted, the cmdlet
+uses the certificate's UPN, then its email name, and reports an error if
+neither is available. Pass `-UPN` explicitly to keep Version 2 targeting behavior.
+
 Unlike Version 2's MSAL-based delegated sign-in, Version 3 does not silently
 renew an expired delegated token. Call `Set-IntuneAuthenticationToken`
 again when it expires. Client-secret authentication still renews automatically.

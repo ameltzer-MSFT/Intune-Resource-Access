@@ -2008,6 +2008,9 @@ finally $($mainTry.Finally.Extent.Text)
                     [Security.Cryptography.RSAEncryptionPadding]::OaepSHA512)
                 [Text.Encoding]::ASCII.GetString($decrypted) | Should -Be $passwordText
             }
+
+            $explicitTarget = New-IntuneUserPfxCertificate -PathToPfxFile $pfxPath -PfxPassword $password -KeyFilePath $keyPath -UPN 'explicit@contoso.com'
+            $explicitTarget.UserPrincipalName | Should -Be 'explicit@contoso.com'
         }
         finally {
             if ($password) { $password.Dispose() }
