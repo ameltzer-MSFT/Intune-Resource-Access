@@ -1963,6 +1963,12 @@ finally $($mainTry.Finally.Extent.Text)
 
     }
 
+    It 'requires UPN for both certificate input parameter sets' {
+        foreach ($parameterSet in (Get-Command New-IntuneUserPfxCertificate).ParameterSets) {
+            ($parameterSet.Parameters | Where-Object Name -eq 'UPN').IsMandatory | Should -BeTrue
+        }
+    }
+
     It 'round-trips an ECC PFX record using an RSA wrapping key' {
         $ecdsa = [Security.Cryptography.ECDsaCng]::new(384)
         $certificate = $null
@@ -1993,10 +1999,10 @@ finally $($mainTry.Finally.Extent.Text)
                 @{ Base64EncodedPfx = [Convert]::ToBase64String($pfxBytes) }
             )
             foreach ($inputParameters in $inputs) {
-                $result = New-IntuneUserPfxCertificate @inputParameters -PfxPassword $password -KeyFilePath $keyPath -IntendedPurpose 1 -PaddingScheme None
+                $result = New-IntuneUserPfxCertificate @inputParameters -PfxPassword $password -UPN 'explicit@contoso.com' -KeyFilePath $keyPath -IntendedPurpose 1 -PaddingScheme None
 
                 $result.KeyAlgorithm | Should -Be 'ecc'
-                $result.UserPrincipalName | Should -Be 'user@contoso.com'
+                $result.UserPrincipalName | Should -Be 'explicit@contoso.com'
                 $result.Thumbprint | Should -Be $certificate.Thumbprint.ToLowerInvariant()
                 $result.PaddingScheme | Should -Be 'OaepSha512'
                 $result.IntendedPurpose | Should -Be 'SmimeEncryption'
@@ -2008,9 +2014,6 @@ finally $($mainTry.Finally.Extent.Text)
                     [Security.Cryptography.RSAEncryptionPadding]::OaepSHA512)
                 [Text.Encoding]::ASCII.GetString($decrypted) | Should -Be $passwordText
             }
-
-            $explicitTarget = New-IntuneUserPfxCertificate -PathToPfxFile $pfxPath -PfxPassword $password -KeyFilePath $keyPath -UPN 'explicit@contoso.com'
-            $explicitTarget.UserPrincipalName | Should -Be 'explicit@contoso.com'
         }
         finally {
             if ($password) { $password.Dispose() }

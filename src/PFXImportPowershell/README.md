@@ -413,14 +413,12 @@ Version 3 preserves:
 - PascalCase PFX object properties.
 - Graph paths, update behavior, and per-record batch continuation.
 
-`Initialize-IntunePfxImportApplication`, setup-object authentication, UPN
-inference, ECC metadata, safer path handling, bounded retries, and `WhatIf`
+`Initialize-IntunePfxImportApplication`, setup-object authentication,
+ECC metadata, safer path handling, bounded retries, and `WhatIf`
 support are Version 3 extensions.
 
-Version 2 required `-UPN` on `New-IntuneUserPfxCertificate`. In Version 3,
-an explicit `-UPN` still selects the target user. If omitted, the cmdlet
-uses the certificate's UPN, then its email name, and reports an error if
-neither is available. Pass `-UPN` explicitly to keep Version 2 targeting behavior.
+`New-IntuneUserPfxCertificate` requires `-UPN`, as in Version 2. The cmdlet
+does not infer the target user from the certificate.
 
 Unlike Version 2's MSAL-based delegated sign-in, Version 3 does not silently
 renew an expired delegated token. Call `Set-IntuneAuthenticationToken`
@@ -463,8 +461,8 @@ when sign-in must be restricted to a known tenant.
 
 The certificate subject defaults to `CN=<TargetUpn>`. Use
 `-CertificateSubject` to choose any valid X.500 subject without changing the
-target user. The target UPN remains in the email Subject Alternative Name used
-for Intune identity inference:
+target user. The sample retains the target UPN in the email Subject Alternative
+Name and passes it explicitly to the cmdlet:
 
 ```powershell
 .\Examples\Test-IntunePfxImportE2E.ps1 `

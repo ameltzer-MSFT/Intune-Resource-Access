@@ -28,8 +28,8 @@ temporary imported certificate record.
 
 .PARAMETER CertificateSubject
 X.500 subject for the temporary certificate. Defaults to CN=<TargetUpn>. The
-target UPN remains in the certificate email Subject Alternative Name so Intune
-can infer the user identity independently of the subject.
+target UPN remains in the certificate email Subject Alternative Name and is
+passed explicitly to the import cmdlet.
 
 .PARAMETER CertificateNotAfter
 Expiry date and time for the temporary certificate. Defaults to seven days
@@ -116,7 +116,7 @@ workflow with the default RSA 2048 certificate.
 .\Test-IntunePfxImportE2E.ps1 -TargetUpn user@contoso.com -CertificateSubject 'CN=Intune PFX E2E Test,O=Contoso'
 
 Uses a custom certificate subject while retaining the target UPN in the email
-Subject Alternative Name used for Intune identity inference.
+Subject Alternative Name.
 
 .EXAMPLE
 .\Test-IntunePfxImportE2E.ps1 -TargetUpn user@contoso.com -CertificateNotAfter '2027-01-01T00:00:00Z'
@@ -583,17 +583,18 @@ try {
     Write-Host "Validating that '$TargetUpn' exists in the authenticated tenant..."
     Get-IntuneUserId -UPN $TargetUpn | Out-Null
 
-    Write-Host 'Creating the imported PFX record. UPN is inferred from the certificate SAN...'
+    Write-Host "Creating the imported PFX record for '$TargetUpn'..."
     $record = New-IntuneUserPfxCertificate `
         -PathToPfxFile $pfxPath `
         -PfxPassword $effectivePfxPassword `
+        -UPN $TargetUpn `
         -ProviderName $ProviderName `
         -KeyName $KeyName `
         -IntendedPurpose $IntendedPurpose `
         -PaddingScheme OaepSha512
 
     if ($record.UserPrincipalName -ne $TargetUpn) {
-        throw "Certificate identity inference returned '$($record.UserPrincipalName)' instead of '$TargetUpn'."
+        throw "Expected record UPN '$TargetUpn' but got '$($record.UserPrincipalName)'."
     }
     if ($record.KeyAlgorithm -ne $Algorithm) {
         throw "Expected the generated record to identify a $Algorithm certificate but got '$($record.KeyAlgorithm)'."

@@ -1242,7 +1242,6 @@ function New-IntuneUserPfxCertificate {
     Secure password that protects the PFX private key.
     .PARAMETER UPN
     Existing Microsoft Entra user principal name in the authenticated tenant that receives the certificate.
-    When omitted, the module uses the certificate UPN or email name.
     .PARAMETER ProviderName
     CNG provider that contains the password-encryption key when KeyFilePath is not used.
     .PARAMETER KeyName
@@ -1261,7 +1260,7 @@ function New-IntuneUserPfxCertificate {
         [Parameter(Mandatory, Position = 1, ParameterSetName = 'SinglePFXFile')][string]$PathToPfxFile,
         [Parameter(Mandatory, Position = 1, ParameterSetName = 'Base64EncodedPfx')][ValidateNotNullOrEmpty()][string]$Base64EncodedPfx,
         [Parameter(Mandatory, Position = 2)][Security.SecureString]$PfxPassword,
-        [Parameter(Position = 3)][string]$UPN,
+        [Parameter(Mandatory, Position = 3)][string]$UPN,
         [Parameter(Position = 4)][string]$ProviderName,
         [Parameter(Position = 5)][string]$KeyName,
         [Parameter(Position = 6)][object]$IntendedPurpose = 'unassigned',
@@ -1315,15 +1314,6 @@ function New-IntuneUserPfxCertificate {
         $oid = $certificate.PublicKey.Oid.Value
         $startDateTime = [DateTimeOffset]$certificate.NotBefore.ToUniversalTime()
         $expirationDateTime = [DateTimeOffset]$certificate.NotAfter.ToUniversalTime()
-        if ([string]::IsNullOrWhiteSpace($UPN)) {
-            $UPN = $certificate.GetNameInfo([Security.Cryptography.X509Certificates.X509NameType]::UpnName, $false)
-            if ([string]::IsNullOrWhiteSpace($UPN)) {
-                $UPN = $certificate.GetNameInfo([Security.Cryptography.X509Certificates.X509NameType]::EmailName, $false)
-            }
-            if ([string]::IsNullOrWhiteSpace($UPN)) {
-                throw [ArgumentException]::new('UPN was not supplied and the PFX certificate does not contain a UPN or email name.')
-            }
-        }
         $passwordBytes = ConvertTo-PasswordBytes -SecureString $PfxPassword
         $encryptedPassword = Invoke-IntunePasswordEncryption -PasswordBytes $passwordBytes -ProviderName $ProviderName -KeyName $KeyName -KeyFilePath $KeyFilePath -PaddingScheme $PaddingScheme
         if ($null -eq $encryptedPassword) {
