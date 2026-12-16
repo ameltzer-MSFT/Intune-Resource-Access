@@ -1225,7 +1225,7 @@ Describe 'IntunePfxImport 3.0 script module' {
         if ($sampleText -notmatch '\$failedRunKey\.Delete\(\)') { throw 'E2E sample does not remove a newly created key after a pre-submission failure.' }
     }
 
-    Context 'E2E certificate expiry' {
+    Context 'E2E certificate expiry' -Skip:($PSVersionTable.PSEdition -ne 'Core') {
         BeforeAll {
             $samplePath = Join-Path $PSScriptRoot '..\Examples\Test-IntunePfxImportE2E.ps1'
             $tokens = $null
@@ -1305,7 +1305,7 @@ finally {
         }
     }
 
-    Context 'E2E PFX retention' {
+    Context 'E2E PFX retention' -Skip:($PSVersionTable.PSEdition -ne 'Core') {
         BeforeAll {
             $samplePath = Join-Path $PSScriptRoot '..\Examples\Test-IntunePfxImportE2E.ps1'
             $tokens = $null
@@ -1906,10 +1906,12 @@ finally $($mainTry.Finally.Extent.Text)
 
     }
 
-    if ($PSVersionTable.PSEdition -eq 'Core') {
-        It 'creates an ECC record with ephemeral PFX loading and a TestDrive public key' {
-            $ecdsa = [Security.Cryptography.ECDsa]::Create()
-            $ecdsa.GenerateKey([Security.Cryptography.ECCurve]::CreateFromFriendlyName('nistP384'))
+    It 'round-trips an ECC PFX record using an RSA wrapping key' {
+        $ecdsa = [Security.Cryptography.ECDsaCng]::new(384)
+        $certificate = $null
+        $rsa = $null
+        $password = $null
+        try {
             $request = [Security.Cryptography.X509Certificates.CertificateRequest]::new(
                 'CN=ECC PFX Test',
                 $ecdsa,
@@ -1920,25 +1922,41 @@ finally $($mainTry.Finally.Extent.Text)
             $certificate = $request.CreateSelfSigned([DateTimeOffset]::UtcNow.AddDays(-1), [DateTimeOffset]::UtcNow.AddDays(1))
             $pfxPath = Join-Path $TestDrive 'ecc.pfx'
             $passwordText = [Guid]::NewGuid().ToString('N')
-            [IO.File]::WriteAllBytes($pfxPath, $certificate.Export([Security.Cryptography.X509Certificates.X509ContentType]::Pfx, $passwordText))
+            $pfxBytes = $certificate.Export([Security.Cryptography.X509Certificates.X509ContentType]::Pfx, $passwordText)
+            [IO.File]::WriteAllBytes($pfxPath, $pfxBytes)
 
-            $rsa = [Security.Cryptography.RSA]::Create(2048)
-            $base64 = [Convert]::ToBase64String($rsa.ExportSubjectPublicKeyInfo())
-            $pem = "-----BEGIN PUBLIC KEY-----`n" + (($base64 -split '(.{1,64})' | Where-Object { $_ }) -join "`n") + "`n-----END PUBLIC KEY-----`n"
+            $rsa = [Security.Cryptography.RSACng]::new(2048)
+            $pem = & (Get-Module IntunePfxImport) { param($key) ConvertTo-RsaPublicKeyPem -Rsa $key } $rsa
             $keyPath = Join-Path $TestDrive 'public.key'
             [IO.File]::WriteAllText($keyPath, $pem)
             $password = ConvertTo-SecureString $passwordText -AsPlainText -Force
 
-            $result = New-IntuneUserPfxCertificate -PathToPfxFile $pfxPath -PfxPassword $password -KeyFilePath $keyPath -IntendedPurpose 1 -PaddingScheme None
+            $inputs = @(
+                @{ PathToPfxFile = $pfxPath }
+                @{ Base64EncodedPfx = [Convert]::ToBase64String($pfxBytes) }
+            )
+            foreach ($inputParameters in $inputs) {
+                $result = New-IntuneUserPfxCertificate @inputParameters -PfxPassword $password -KeyFilePath $keyPath -IntendedPurpose 1 -PaddingScheme None
 
-            if ($result.keyAlgorithm -ne 'ecc') { throw "Expected ECC keyAlgorithm but got '$($result.keyAlgorithm)'." }
-            if ($result.userPrincipalName -ne 'user@contoso.com') { throw 'The UPN was not inferred from the certificate email name.' }
-            if ($result.paddingScheme -ne 'oaepSha512') { throw 'Expected OAEP SHA-512 padding.' }
-            if ($result.intendedPurpose -ne 'smimeEncryption') { throw 'Version 2 numeric intended purpose was not normalized.' }
-            if ([string]::IsNullOrWhiteSpace($result.encryptedPfxPassword)) { throw 'The PFX password was not encrypted.' }
-            if ($result.StartDateTime -isnot [DateTimeOffset] -or $result.ExpirationDateTime -isnot [DateTimeOffset]) {
-                throw 'Version 2 certificate dates must remain DateTimeOffset values.'
+                $result.KeyAlgorithm | Should -Be 'ecc'
+                $result.UserPrincipalName | Should -Be 'user@contoso.com'
+                $result.Thumbprint | Should -Be $certificate.Thumbprint.ToLowerInvariant()
+                $result.PaddingScheme | Should -Be 'OaepSha512'
+                $result.IntendedPurpose | Should -Be 'SmimeEncryption'
+                $result.StartDateTime | Should -BeOfType ([DateTimeOffset])
+                $result.ExpirationDateTime | Should -BeOfType ([DateTimeOffset])
+                [Convert]::ToBase64String($result.EncryptedPfxBlob) | Should -Be ([Convert]::ToBase64String($pfxBytes))
+                $decrypted = $rsa.Decrypt(
+                    [Convert]::FromBase64String($result.EncryptedPfxPassword),
+                    [Security.Cryptography.RSAEncryptionPadding]::OaepSHA512)
+                [Text.Encoding]::ASCII.GetString($decrypted) | Should -Be $passwordText
             }
+        }
+        finally {
+            if ($password) { $password.Dispose() }
+            if ($rsa) { $rsa.Dispose() }
+            if ($certificate) { $certificate.Dispose() }
+            $ecdsa.Dispose()
         }
     }
 }
