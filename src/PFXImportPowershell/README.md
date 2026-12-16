@@ -309,9 +309,9 @@ Add-IntuneKspKey `
 ```
 
 The software-provider ACL grants built-in Administrators full control and
-Server Operators and Local System read access. When the Certificate Connector
-runs as a domain account, supply `-ConnectorServiceAccount` to grant that
-account read access too.
+Server Operators read access, matching Version 2. Supply
+`-ConnectorServiceAccount` to explicitly grant the Certificate Connector
+account read access, including `NT AUTHORITY\SYSTEM` if needed.
 
 Provider and key values supplied to `New-IntuneUserPfxCertificate` are remembered
 for later calls in the same module session, matching Version 2 behavior.
@@ -416,6 +416,10 @@ Version 3 preserves:
 `Initialize-IntunePfxImportApplication`, setup-object authentication, UPN
 inference, ECC metadata, safer path handling, bounded retries, and `WhatIf`
 support are Version 3 extensions.
+
+Unlike Version 2's MSAL-based delegated sign-in, Version 3 does not silently
+renew an expired delegated token. Call `Set-IntuneAuthenticationToken`
+again when it expires. Client-secret authentication still renews automatically.
 
 ### Breaking change: sovereign-cloud manifest
 

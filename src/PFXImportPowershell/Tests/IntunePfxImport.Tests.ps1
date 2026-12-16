@@ -358,19 +358,24 @@ Describe 'IntunePfxImport 3.0 script module' {
         if ($result.PropertyCount -ne 1) {
             throw 'The software KSP creation parameters must contain one security descriptor.'
         }
-        if ($result.Sddl -ne 'D:(A;;FA;;;BA)(A;;GR;;;SO)(A;;GR;;;SY)') {
+        if ($result.Sddl -ne 'D:(A;;FA;;;BA)(A;;GR;;;SO)') {
             throw "The connector key ACL is incorrect: $($result.Sddl)"
         }
     }
 
-    It 'adds a configured connector service account to the key ACL' {
+    It 'adds an explicit connector service account to the key ACL' -TestCases @(
+        @{ Account = 'NT AUTHORITY\NETWORK SERVICE'; SidAlias = 'NS' }
+        @{ Account = 'NT AUTHORITY\SYSTEM'; SidAlias = 'SY' }
+    ) {
+        param($Account, $SidAlias)
         $result = & (Get-Module IntunePfxImport) {
+            param($serviceAccount)
             $parameters = New-Object Security.Cryptography.CngKeyCreationParameters
 
             Add-IntuneConnectorKeyAccess `
                 -Parameters $parameters `
                 -ProviderName 'Microsoft Software Key Storage Provider' `
-                -ConnectorServiceAccount 'NT AUTHORITY\NETWORK SERVICE'
+                -ConnectorServiceAccount $serviceAccount
 
             $property = @($parameters.Parameters | Where-Object Name -eq 'Security Descr')[0]
             $descriptor = [Security.AccessControl.RawSecurityDescriptor]::new(
@@ -378,11 +383,13 @@ Describe 'IntunePfxImport 3.0 script module' {
                 0)
             $descriptor.GetSddlForm(
                 [Security.AccessControl.AccessControlSections]::Access)
-        }
+        } $Account
 
-        if ($result -notmatch '\(A;;GR;;;NS\)') {
-            throw "The connector service account is missing from the key ACL: $result"
-        }
+        $result | Should -Be "D:(A;;FA;;;BA)(A;;GR;;;SO)(A;;GR;;;$SidAlias)"
+    }
+
+    It 'accepts a legacy provider-supported RSA key length under WhatIf' {
+        Add-IntuneKspKey 'Microsoft Software Key Storage Provider' "test-$([guid]::NewGuid())" 1024 -WhatIf -ErrorAction Stop
     }
 
     It 'preserves Version 2 positional metadata for local key commands' {
@@ -1001,6 +1008,56 @@ Describe 'IntunePfxImport 3.0 script module' {
         }
         if ($json -notmatch '"expirationDateTime"\s*:\s*"2025-01-03T03:04:05(\.0+)?Z"') {
             throw "expirationDateTime must be serialized as ISO-8601 UTC. Body: $json"
+        }
+    }
+
+    It 'reports a failed lookup and <Action> behaves correctly for <Command>' -TestCases @(
+        @{ Command = 'Get-IntuneUserPfxCertificate'; Action = 'Continue' }
+        @{ Command = 'Get-IntuneUserPfxCertificate'; Action = 'Stop' }
+        @{ Command = 'Remove-IntuneUserPfxCertificate'; Action = 'Continue' }
+        @{ Command = 'Remove-IntuneUserPfxCertificate'; Action = 'Stop' }
+    ) {
+        param($Command, $Action)
+
+        Mock Invoke-RestMethod -ModuleName IntunePfxImport {
+            if ($Uri -match '/oauth2/v2.0/token$') {
+                return [pscustomobject]@{ access_token = 'batch-test-token'; expires_in = 3600 }
+            }
+            if ([uri]::UnescapeDataString($Uri) -match 'first@contoso\.com') {
+                throw [Net.WebException]::new('First user lookup failed.')
+            }
+            if ($Method -eq 'Delete') { return }
+            if ($Uri -match '/users\?') {
+                return [pscustomobject]@{ value = @([pscustomobject]@{ id = '0123456789abcdef0123456789abcdef' }) }
+            }
+            [pscustomobject]@{ value = @([pscustomobject]@{
+                userPrincipalName = 'second@contoso.com'; thumbprint = 'abc123'
+            }) }
+        }
+        $secret = ConvertTo-SecureString 'batch-test-secret' -AsPlainText -Force
+        Set-IntuneAuthenticationToken -ClientId '11111111-1111-1111-1111-111111111111' -TenantId '22222222-2222-2222-2222-222222222222' -ClientSecret $secret -Confirm:$false
+        $users = @('first@contoso.com', 'second@contoso.com')
+
+        if ($Action -eq 'Stop') {
+            { & $Command -UserList $users -ErrorAction Stop -Confirm:$false } | Should -Throw '*First user lookup failed.*'
+        }
+        else {
+            $results = & $Command -UserList $users -ErrorAction Continue -Confirm:$false 2>&1
+            @($results | Where-Object { $_ -is [Management.Automation.ErrorRecord] }).Exception.Message |
+                Should -Be 'First user lookup failed.'
+            if ($Command -like 'Get-*') {
+                @($results | Where-Object { $_ -is [Microsoft.Management.Services.Api.UserPFXCertificate] }).UserPrincipalName |
+                    Should -Be 'second@contoso.com'
+            }
+        }
+
+        $laterLookups = if ($Action -eq 'Continue') { 1 } else { 0 }
+        $deletes = if ($Action -eq 'Continue' -and $Command -like 'Remove-*') { 1 } else { 0 }
+        Should -Invoke Invoke-RestMethod -ModuleName IntunePfxImport -Exactly -Times $laterLookups -ParameterFilter {
+            $Method -eq 'Get' -and $Uri -like '*/deviceManagement/userPfxCertificates?*second*'
+        }
+        Should -Invoke Invoke-RestMethod -ModuleName IntunePfxImport -Exactly -Times $deletes -ParameterFilter {
+            $Method -eq 'Delete' -and $Uri -like '*/0123456789abcdef0123456789abcdef-abc123'
         }
     }
 

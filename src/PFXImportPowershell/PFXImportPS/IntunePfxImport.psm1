@@ -757,8 +757,7 @@ function Add-IntuneConnectorKeyAccess {
 
     $accessRules = @(
         '(A;;FA;;;BA)',
-        '(A;;GR;;;SO)',
-        '(A;;GR;;;SY)'
+        '(A;;GR;;;SO)'
     )
     if (-not [string]::IsNullOrWhiteSpace($ConnectorServiceAccount)) {
         try {
@@ -809,7 +808,7 @@ function Add-IntuneKspKey {
     param(
         [Parameter(Mandatory, Position = 1)][ValidateNotNullOrEmpty()][string]$ProviderName,
         [Parameter(Mandatory, Position = 2)][ValidateNotNullOrEmpty()][string]$KeyName,
-        [Parameter(Position = 3)][ValidateRange(2048, 16384)][int]$KeyLength = 2048,
+        [Parameter(Position = 3)][int]$KeyLength = 2048,
         [switch]$MakeExportable,
         [string]$ConnectorServiceAccount
     )
@@ -1418,7 +1417,14 @@ function Get-IntuneUserPfxCertificate {
         else { $queries = @('deviceManagement/userPfxCertificates') }
         foreach ($query in $queries) {
             do {
-                $response = Invoke-IntuneGraphRequest -Method Get -Path $query
+                try {
+                    $response = Invoke-IntuneGraphRequest -Method Get -Path $query
+                }
+                catch {
+                    if ((-not $UserThumbprintList -and -not $UserList) -or $null -eq $script:AuthContext) { throw }
+                    $PSCmdlet.WriteError($_)
+                    break
+                }
                 foreach ($certificate in @($response.value)) {
                     Write-Output (ConvertFrom-IntuneUserPfxResponse -Certificate $certificate)
                 }
@@ -1494,8 +1500,8 @@ function Remove-IntuneUserPfxCertificate {
     process {
         $targets = @()
         if ($PSCmdlet.ParameterSetName -eq 'FromUsers') {
-            foreach ($user in $UserList) {
-                $targets += Get-IntuneUserPfxCertificate -UserList $user | ForEach-Object { [pscustomobject]@{ User = $_.userPrincipalName; Thumbprint = $_.thumbprint } }
+            if ($UserList) {
+                $targets = Get-IntuneUserPfxCertificate -UserList $UserList | ForEach-Object { [pscustomobject]@{ User = $_.userPrincipalName; Thumbprint = $_.thumbprint } }
             }
         }
         elseif ($PSCmdlet.ParameterSetName -eq 'FromUserPFXCertificates') {
