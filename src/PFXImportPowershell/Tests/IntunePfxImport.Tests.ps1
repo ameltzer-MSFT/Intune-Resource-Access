@@ -851,6 +851,22 @@ Describe 'IntunePfxImport 3.0 script module' {
         $token | Should -Be 'valid-token'
     }
 
+    It 'requires explicit sign-in after a delegated token expires without calling Graph' {
+        Mock Invoke-RestMethod -ModuleName IntunePfxImport { throw 'Unexpected HTTP request.' }
+        & (Get-Module IntunePfxImport) {
+            $script:AuthContext = [pscustomobject]@{
+                AccessToken = 'expired-token'
+                ExpiresOn = [DateTimeOffset]::UtcNow.AddMinutes(-1)
+                AuthenticationType = 'DeviceCode'
+                GraphUri = 'https://graph.microsoft.com'
+                SchemaVersion = 'beta'
+            }
+        }
+
+        { Get-IntuneUserPfxCertificate } | Should -Throw '*cached user token has expired. Call Set-IntuneAuthenticationToken again*'
+        Should -Invoke Invoke-RestMethod -ModuleName IntunePfxImport -Times 0 -Exactly
+    }
+
     It 'increases the device-code polling interval after slow_down' {
         $global:IntunePfxTestDevicePoll = 0
         $global:IntunePfxTestSleepIntervals = @()
@@ -1190,6 +1206,69 @@ Describe 'IntunePfxImport 3.0 script module' {
         }
     }
 
+    It 'reports cross-page duplicates for the affected pair and continues with the next pair' {
+        Mock Invoke-IntuneGraphRequest -ModuleName IntunePfxImport {
+            param($Path)
+            if ($Path -eq 'duplicate-page') {
+                return [pscustomobject]@{ value = @([pscustomobject]@{ id = 'duplicate' }) }
+            }
+            if ($Path -match 'first') {
+                return [pscustomobject]@{
+                    value = @([pscustomobject]@{ id = 'first' })
+                    '@odata.nextLink' = 'duplicate-page'
+                }
+            }
+            return [pscustomobject]@{ value = @([pscustomobject]@{ id = 'second' }) }
+        }
+        $filters = @(
+            @{ User = 'first@contoso.com'; Thumbprint = 'abc' }
+            @{ User = 'second@contoso.com'; Thumbprint = 'def' }
+        )
+
+        $output = @(Get-IntuneUserPfxCertificate -UserThumbprintList $filters -ErrorAction Continue 2>&1)
+
+        $output.Count | Should -Be 3
+        $output[0].Exception.Message | Should -BeLike '*Multiple records returned*'
+        $output[0].TargetObject.User | Should -Be 'first@contoso.com'
+        $output[0].TargetObject.Thumbprint | Should -Be 'abc'
+        $output[1].Id | Should -Be 'first'
+        $output[2].Id | Should -Be 'second'
+    }
+
+    It 'reports a failed continuation without dropping an exact match already read' {
+        Mock Invoke-RestMethod -ModuleName IntunePfxImport {
+            param($Uri)
+            if ($Uri -match '/oauth2/v2.0/token$') {
+                return [pscustomobject]@{ access_token = 'paging-token'; expires_in = 3600 }
+            }
+            if ($Uri -match 'unavailable-page') {
+                throw [InvalidOperationException]::new('Continuation page unavailable.')
+            }
+            if ($Uri -match 'first') {
+                return [pscustomobject]@{
+                    value = @([pscustomobject]@{ id = 'first' })
+                    '@odata.nextLink' = 'https://graph.microsoft.com/beta/deviceManagement/userPfxCertificates?$skiptoken=unavailable-page'
+                }
+            }
+            return [pscustomobject]@{ value = @([pscustomobject]@{ id = 'second' }) }
+        }
+        $secret = ConvertTo-SecureString 'paging-secret' -AsPlainText -Force
+        Set-IntuneAuthenticationToken -ClientId '11111111-1111-1111-1111-111111111111' -TenantId '22222222-2222-2222-2222-222222222222' -ClientSecret $secret -Confirm:$false
+        $filters = @(
+            @{ User = 'first@contoso.com'; Thumbprint = 'abc' }
+            @{ User = 'second@contoso.com'; Thumbprint = 'def' }
+        )
+
+        $output = @(Get-IntuneUserPfxCertificate -UserThumbprintList $filters -ErrorAction Continue 2>&1)
+
+        $output.Count | Should -Be 3
+        $output[0].Exception.Message | Should -Be 'Continuation page unavailable.'
+        $output[1].Id | Should -Be 'first'
+        $output[2].Id | Should -Be 'second'
+        { Get-IntuneUserPfxCertificate -UserThumbprintList $filters -ErrorAction Stop } |
+            Should -Throw '*Continuation page unavailable*'
+    }
+
     It 'normalizes Graph responses to the Version 2 PascalCase object shape' {
         Mock -CommandName Invoke-RestMethod -ModuleName IntunePfxImport {
             param($Uri)
@@ -1216,6 +1295,17 @@ Describe 'IntunePfxImport 3.0 script module' {
         if ($result.PaddingScheme -ne [Microsoft.Management.Services.Api.UserPfxPaddingScheme]::OaepSha512) { throw 'PaddingScheme was not restored to the legacy enum.' }
         if ($result.EncryptedPfxBlob -isnot [byte[]] -or $result.EncryptedPfxBlob.Length -ne 3) { throw 'Graph Base64 was not restored to byte[].' }
         if ($result.StartDateTime -isnot [DateTimeOffset]) { throw 'Graph dates were not restored to DateTimeOffset.' }
+    }
+
+    It 'preserves the instant and fractional seconds of a deserialized UTC Graph timestamp' {
+        $module = Get-Module IntunePfxImport
+        $expected = [DateTimeOffset]::new(2025, 1, 2, 3, 4, 5, [TimeSpan]::Zero).AddTicks(1234567)
+        $result = & $module {
+            param($timestamp)
+            ConvertFrom-IntuneUserPfxResponse -Certificate ([pscustomobject]@{ startDateTime = $timestamp })
+        } $expected.UtcDateTime
+
+        $result.StartDateTime.ToString('o') | Should -Be $expected.ToString('o')
     }
 
     It 'normalizes intended-purpose casing before creating records' {

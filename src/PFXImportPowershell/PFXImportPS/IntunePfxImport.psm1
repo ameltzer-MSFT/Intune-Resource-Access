@@ -434,10 +434,15 @@ function ConvertFrom-IntuneUserPfxResponse {
             $null -ne $value -and
             $value -isnot [DateTimeOffset]
         ) {
-            $value = [DateTimeOffset]::Parse(
-                [string]$value,
-                [Globalization.CultureInfo]::InvariantCulture,
-                [Globalization.DateTimeStyles]::RoundtripKind)
+            if ($value -is [DateTime]) {
+                $value = [DateTimeOffset]::new($value)
+            }
+            else {
+                $value = [DateTimeOffset]::Parse(
+                    [string]$value,
+                    [Globalization.CultureInfo]::InvariantCulture,
+                    [Globalization.DateTimeStyles]::RoundtripKind)
+            }
         }
         $properties[$property] = $value
     }
@@ -1418,7 +1423,8 @@ function Get-IntuneUserPfxCertificate {
             }
         }
         else { $queries = @('deviceManagement/userPfxCertificates') }
-        :lookup foreach ($query in $queries) {
+        :lookup for ($queryIndex = 0; $queryIndex -lt $queries.Count; $queryIndex++) {
+            $query = $queries[$queryIndex]
             $firstMatch = $null
             $matchCount = 0
             do {
@@ -1428,6 +1434,7 @@ function Get-IntuneUserPfxCertificate {
                 catch {
                     if ((-not $UserThumbprintList -and -not $UserList) -or $null -eq $script:AuthContext) { throw }
                     $PSCmdlet.WriteError($_)
+                    if ($matchCount -eq 1) { break }
                     continue lookup
                 }
                 foreach ($certificate in $response.value) {
@@ -1451,7 +1458,7 @@ function Get-IntuneUserPfxCertificate {
                         [InvalidOperationException]::new($message),
                         'IntunePfxImportUnexpectedMatchCount',
                         [Management.Automation.ErrorCategory]::InvalidResult,
-                        $UserThumbprintList))
+                        $UserThumbprintList[$queryIndex]))
                 }
                 if ($matchCount -gt 0) {
                     Write-Output (ConvertFrom-IntuneUserPfxResponse -Certificate $firstMatch)

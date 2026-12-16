@@ -429,8 +429,10 @@ support are Version 3 extensions.
 does not infer the target user from the certificate.
 
 Unlike Version 2's MSAL-based delegated sign-in, Version 3 does not silently
-renew an expired delegated token. Call `Set-IntuneAuthenticationToken`
-again when it expires. Client-secret authentication still renews automatically.
+renew an expired delegated token. The cached token is reused until its actual
+expiry. A long-running delegated import can fail on requests made after that
+point; call `Set-IntuneAuthenticationToken` again before retrying failed
+records. Client-secret authentication still renews automatically.
 
 ### Breaking change: sovereign-cloud manifest
 
